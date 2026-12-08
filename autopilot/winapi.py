@@ -799,3 +799,69 @@ def screen_summary() -> dict[str, object]:
         "cursor": list(get_cursor_pos()),
         "elevated": is_elevated(),
     }
+
+
+def print_window_bgra(hwnd: int) -> tuple[int, int, bytes] | None:
+    """用 ``PrintWindow`` + ``PW_RENDERFULLCONTENT`` 抓窗口**客户区**，返回 ``(宽, 高, BGRA)``。
+
+    与 ``BitBlt`` 的关键区别：**不受遮挡影响**。窗口被别的窗口压住、甚至有一半在
+    屏幕外，拿到的仍是它自己渲染的内容（Win10 1809+ 的 Chromium 走 DWM 合成，
+    实测有效）。失败返回 ``None``，调用方应退回 ``screen.capture``。
+    """
+    _require_windows()
+    enable_dpi_awareness()
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+    rect = get_client_rect(hwnd)
+    width, height = rect.width, rect.height
+    if width < 1 or height < 1:
+        return None
+
+    class _BITMAPINFOHEADER(ctypes.Structure):
+        _fields_ = [("biSize", ctypes.c_uint32), ("biWidth", ctypes.c_int32),
+                    ("biHeight", ctypes.c_int32), ("biPlanes", ctypes.c_uint16),
+                    ("biBitCount", ctypes.c_uint16), ("biCompression", ctypes.c_uint32),
+                    ("biSizeImage", ctypes.c_uint32), ("biXPelsPerMeter", ctypes.c_int32),
+                    ("biYPelsPerMeter", ctypes.c_int32), ("biClrUsed", ctypes.c_uint32),
+                    ("biClrImportant", ctypes.c_uint32)]
+
+    class _BITMAPINFO(ctypes.Structure):
+        _fields_ = [("bmiHeader", _BITMAPINFOHEADER), ("bmiColors", ctypes.c_uint32 * 3)]
+
+    screen_dc = user32.GetDC(ctypes.c_void_p(hwnd))
+    if not screen_dc:
+        return None
+    mem_dc = None
+    bitmap = None
+    previous = None
+    try:
+        mem_dc = gdi32.CreateCompatibleDC(ctypes.c_void_p(screen_dc))
+        bitmap = gdi32.CreateCompatibleBitmap(ctypes.c_void_p(screen_dc), width, height)
+        if not mem_dc or not bitmap:
+            return None
+        previous = gdi32.SelectObject(ctypes.c_void_p(mem_dc), ctypes.c_void_p(bitmap))
+        if not user32.PrintWindow(ctypes.c_void_p(hwnd), ctypes.c_void_p(mem_dc), 0x2):
+            return None
+        info = _BITMAPINFO()
+        info.bmiHeader.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
+        info.bmiHeader.biWidth = width
+        info.bmiHeader.biHeight = -height          # 负高度 = 自上而下，正好是 BGRA 行序
+        info.bmiHeader.biPlanes = 1
+        info.bmiHeader.biBitCount = 32
+        info.bmiHeader.biCompression = 0           # BI_RGB
+        buf = ctypes.create_string_buffer(width * height * 4)
+        lines = gdi32.GetDIBits(ctypes.c_void_p(mem_dc), ctypes.c_void_p(bitmap), 0,
+                                height, buf, ctypes.byref(info), 0)
+        if lines != height:
+            return None
+        return width, height, buf.raw
+    finally:
+        try:
+            if previous:
+                gdi32.SelectObject(ctypes.c_void_p(mem_dc), ctypes.c_void_p(previous))
+            if bitmap:
+                gdi32.DeleteObject(ctypes.c_void_p(bitmap))
+            if mem_dc:
+                gdi32.DeleteDC(ctypes.c_void_p(mem_dc))
+        finally:
+            user32.ReleaseDC(ctypes.c_void_p(hwnd), ctypes.c_void_p(screen_dc))

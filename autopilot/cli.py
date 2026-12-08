@@ -714,6 +714,31 @@ def cmd_serve(args: argparse.Namespace) -> int:
                  allow_danger=args.allow_dangerous, open_browser=not args.no_browser)
 
 
+def cmd_bridge(args: argparse.Namespace) -> int:
+    """常驻扩展桥：让扩展那条 WebSocket 一直挂着，不随命令进程生灭。"""
+    from . import extbridge
+
+    log_path = Path(args.workspace or ROOT) / "var" / "logs" / "ext_bridge.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+
+    def say(msg: str) -> None:
+        line = f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}"
+        try:
+            print(line, flush=True)
+        except Exception:
+            pass
+        try:
+            with open(log_path, "a", encoding="utf-8") as fh:
+                fh.write(line + "\n")
+        except OSError:
+            pass
+
+    return extbridge.serve_forever(port=args.port, ctl_port=args.ctl_port, log=say)
+
+
 # --------------------------------------------------------------------------
 # 参数解析
 # --------------------------------------------------------------------------
@@ -722,7 +747,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 # 子命令的短写（在 cmd 里敲 ap d screenshot 比 python -m autopilot do screenshot 快得多）
 COMMAND_ALIASES = {
     "r": "run", "o": "observe", "d": "do", "a": "actions", "f": "flow",
-    "sc": "selfcheck", "dr": "doctor", "cfg": "config", "s": "serve",
+    "sc": "selfcheck", "dr": "doctor", "cfg": "config", "s": "serve", "b": "bridge",
 }
 
 
@@ -830,6 +855,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--port", type=int, default=8787)
     p_srv.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_br = sub.add_parser("bridge", aliases=["b"], parents=[common],
+                   help="常驻扩展桥（让扩展连接一直挂着）")
+    p_br.add_argument("--port", type=int, default=None, help="扩展端口（默认 8849）")
+    p_br.add_argument("--ctl-port", type=int, default=None, help="控制端口（默认 8850）")
+    p_br.set_defaults(func=cmd_bridge)
 
     return parser
 

@@ -602,57 +602,58 @@ async function handle(op, p) {
         if (full) opts.captureBeyondViewport = true;
         return withTimeout(send(tabId, "Page.captureScreenshot", opts), 8000, "截图");
       };
-
-      // 后台/最小化时 Chromium 不合成帧，Page.captureScreenshot 会一直挂着。
-      // 用 Emulation.setDeviceMetricsOverride 伪造一个视口，Chromium 就会走离屏
-      // 渲染，被遮挡也能出图——而且一次能拍整页（不用滚动拼接）。
-      // 拍完必须 clear，否则页面布局被一直改着。
-      const offscreen = async (full) => {
-        const expr = "JSON.stringify({w: Math.max(innerWidth, document.documentElement.scrollWidth),"
-          + " h: " + (full ? "Math.max(innerHeight, document.documentElement.scrollHeight)" : "innerHeight")
-          + ", d: devicePixelRatio || 1})";
-        const { result } = await send(tabId, "Runtime.evaluate", {
-          expression: expr, returnByValue: true,
-        });
-        const v = JSON.parse(result.value);
-        await send(tabId, "Emulation.setDeviceMetricsOverride", {
-          width: Math.max(320, Math.ceil(v.w)),
-          height: Math.max(240, Math.ceil(v.h)),
-          deviceScaleFactor: v.d || 1,
-          mobile: false,
-        });
-        try {
-          await sleep(60);
-          return await shot(full);
-        } finally {
-          try { await send(tabId, "Emulation.clearDeviceMetricsOverride"); } catch (_) {}
-        }
-      };
-
-      // 先走离屏（前台后台都能用，且更快），失败再退回前台合成
-      let res;
+      // 三级兜底，每一级都必须有超时：窗口在后台／最小化时 Chromium 不给合成帧，
+      // 截图会一直挂着不返回（实测同一个调用要么 70 毫秒返回、要么挂死到超时，
+      // 没有中间值）。
+      // ① 先骗一个离屏视口：setDeviceMetricsOverride 会强制按给定尺寸重新布局并
+      //    合成一帧，不需要把窗口顶到前台——这才是"后台截图"该走的路。
+      let res = null;
       let mode = "offscreen";
       try {
-        res = await offscreen(!!p.full_page);
+        const tab = await chrome.tabs.get(tabId);
+        const width = Math.max(320, Math.min(1600, (tab && tab.width) || 1280));
+        const height = Math.max(240, Math.min(2000, (tab && tab.height) || 900));
+        await withTimeout(
+          send(tabId, "Emulation.setDeviceMetricsOverride",
+               { width, height, deviceScaleFactor: 1, mobile: false }),
+          3000, "离屏视口");
+        res = await shot(!!p.full_page);
       } catch (err) {
-        try {
-          res = await shot(!!p.full_page);
-          mode = "direct";
-        } catch (err2) {
-          try {
-            await chrome.tabs.update(tabId, { active: true });
-            const tab = await chrome.tabs.get(tabId);
-            if (tab && tab.windowId !== undefined) {
-              await chrome.windows.update(tab.windowId, { focused: true });
-            }
-          } catch (_) {}
-          await sleep(250);
-          res = await shot(false);
-          mode = "foreground";
-        }
+        res = null;
       }
-      return { base64: res.data, mode,
-               full_page: !!p.full_page && mode !== "foreground" };
+      try {
+        await send(tabId, "Emulation.clearDeviceMetricsOverride", {});
+      } catch (_) { /* 清不掉也只是这一条命令失败，不影响后面的兜底 */ }
+      if (res && res.data) {
+        return { base64: res.data, full_page: !!p.full_page, mode };
+      }
+      // ② 直接截：通道刚 attach 上时偶尔也能出图。
+      try {
+        res = await shot(!!p.full_page);
+        mode = "direct";
+      } catch (err) {
+        res = null;
+      }
+      if (res && res.data) {
+        return { base64: res.data, full_page: !!p.full_page, mode };
+      }
+      // ③ 最后一招：把标签页切到前台、窗口提到最前，再截可视区（整页就没得选了）。
+      try {
+        await chrome.tabs.update(tabId, { active: true });
+        const tab = await chrome.tabs.get(tabId);
+        if (tab && tab.windowId !== undefined) {
+          await chrome.windows.update(tab.windowId, { focused: true });
+        }
+      } catch (_) { /* 没有 windows 权限就算了，下面的重试本身也有价值 */ }
+      await sleep(250);
+      res = await shot(false);
+      mode = "foreground";
+      return {
+        base64: res.data,
+        full_page: false,
+        mode,
+        fell_back: !!p.full_page,
+      };
     }
 
     case "reload": {

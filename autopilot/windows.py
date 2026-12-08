@@ -438,15 +438,57 @@ def set_always_on_top(hwnd: int, on_top: bool = True) -> None:
 WM_CLOSE = 0x0010
 
 
-def close_window(hwnd: int, force: bool = False) -> bool:
-    """关闭窗口。``force=True`` 时直接 TerminateProcess 该窗口所属进程。"""
-    if force:
-        pid = winapi.get_window_pid(hwnd)
-        if pid:
-            return kill_process(pid)
+SHELL_PROTECTED_PROCESSES = frozenset({
+    "explorer.exe", "lsass.exe", "csrss.exe", "wininit.exe", "winlogon.exe",
+    "services.exe", "smss.exe", "svchost.exe", "dwm.exe", "sihost.exe",
+    "ctfmon.exe", "taskhostw.exe", "system", "registry", "memory compression",
+})
+
+PROCESS_SYNCHRONIZE = 0x00100000
+WAIT_TIMEOUT_ = 0x102
+
+
+def _pid_alive(pid: int) -> bool:
+    """进程是否还活着（只取同步句柄，不杀不改）。"""
+    if pid <= 0:
+        return False
+    handle = _kernel32.OpenProcess(PROCESS_SYNCHRONIZE, False, int(pid))
+    if not handle:
+        return False
+    try:
+        return _kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT_
+    finally:
+        _kernel32.CloseHandle(handle)
+
+
+def close_window(hwnd: int, force: bool = False, wait: float = 1.5) -> bool:
+    """关闭窗口。
+
+    ``force=False``：只发 ``WM_CLOSE``，效果和点右上角 × 一样，程序有机会
+    弹"是否保存"。
+
+    ``force=True``：先发 ``WM_CLOSE`` 并等 ``wait`` 秒，**还没退才**
+    TerminateProcess。为什么要改：原来直接杀进程，而 explorer.exe 的窗口
+    （任何文件夹）一杀就把整个桌面代理进程带走了；白名单里的进程一律拒绝
+    强制关闭。
+    """
+    if not force:
+        _user32.PostMessageW(ctypes.c_void_p(int(hwnd)), WM_CLOSE, 0, 0)
+        return True
+    pid = winapi.get_window_pid(hwnd)
+    if not pid:
+        _user32.PostMessageW(ctypes.c_void_p(int(hwnd)), WM_CLOSE, 0, 0)
+        return False
+    name = (winapi.process_name(pid) or "").strip().lower()
+    if name in SHELL_PROTECTED_PROCESSES:
         return False
     _user32.PostMessageW(ctypes.c_void_p(int(hwnd)), WM_CLOSE, 0, 0)
-    return True
+    deadline = time.time() + max(0.0, float(wait))
+    while time.time() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return kill_process(pid)
 
 
 # --------------------------------------------------------------------------

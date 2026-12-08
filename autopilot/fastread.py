@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import re
 import subprocess
 import sys
@@ -121,6 +122,8 @@ class OCRDaemon:
         self._exe = exe
         self._proc: subprocess.Popen[str] | None = None
         self._lock = threading.Lock()
+        self._lines: queue.Queue[str | None] = queue.Queue()
+        self._pump: threading.Thread | None = None
 
     # -- 生命周期 --------------------------------------------------------
     @property
@@ -140,7 +143,10 @@ class OCRDaemon:
             stderr=subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        ready = self._readline(proc)
+        self._lines = queue.Queue()
+        self._pump = threading.Thread(target=self._pump_lines, args=(proc,), daemon=True)
+        self._pump.start()
+        ready = self._readline()
         if not (ready and ready.get("ready")):
             try:
                 proc.kill()
@@ -149,10 +155,29 @@ class OCRDaemon:
             raise RuntimeError(f"OCR 常驻进程没有就绪：{ready}")
         return proc
 
-    @staticmethod
-    def _readline(proc: subprocess.Popen[str]) -> dict[str, Any] | None:
-        assert proc.stdout is not None
-        line = proc.stdout.readline()
+    def _pump_lines(self, proc: subprocess.Popen[str]) -> None:
+        """单独线程读 stdout，主线程才有机会用超时等待。"""
+        stream = proc.stdout
+        try:
+            if stream is not None:
+                for line in stream:
+                    self._lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._lines.put(None)
+
+    def _readline(self) -> dict[str, Any] | None:
+        """带超时地读一行应答。
+
+        以前是裸 ``readline()``：OCR 子进程一卡住，``self._lock`` 永不释放，
+        之后每次读图都排在它后面——感知链路整条挂死，且从外面看不出在等什么。
+        现在超时抛 ``RuntimeError``，``read()`` 会 kill 旧进程重开一个。
+        """
+        try:
+            line = self._lines.get(timeout=self.timeout)
+        except queue.Empty as exc:
+            raise RuntimeError(f"OCR 进程 {self.timeout:.0f}s 没有响应") from exc
         if not line:
             return None
         try:
@@ -195,7 +220,7 @@ class OCRDaemon:
                         raise RuntimeError("stdin 不可用")
                     proc.stdin.write(payload + "\n")
                     proc.stdin.flush()
-                    answer = self._readline(proc)
+                    answer = self._readline()
                     if answer is None:
                         raise RuntimeError("OCR 进程没有响应（可能已退出）")
                     answer["wall_ms"] = round((time.perf_counter() - started) * 1000, 1)
@@ -215,6 +240,37 @@ def _wants_precision(prompt: str) -> bool:
     return any(k in prompt for k in keys) or any(ch in _MATH_HINTS for ch in prompt)
 
 
+def _scaled(path: Path, scale: float) -> Path:
+    """把图放大到 ``scale`` 倍再交给 OCR，结果缓存在原图旁边。
+
+    为什么要放大：Windows OCR 对小字号（这个页面的正文实测约 16 px）会丢笔画，
+    ``测试`` 读成 ``氵则试``、``是否`` 少一个 ``是``。这类错误既不影响
+    ``garble_score`` 也不像乱码，模型会当成真的读进去——题目含义就变了。
+    放大 2 倍（LANCZOS）能把笔画补齐，代价只是几十毫秒。
+
+    缓存键带缩放倍率，并按 mtime 判断是否过期：同一张截图被反复读时不重复缩放。
+    任何一步失败都退回原图，放大只是锦上添花，不能变成新的失败点。
+    """
+    if scale <= 1.0:
+        return path
+    target = path.with_name(f"{path.stem}@{scale:g}x{path.suffix}")
+    try:
+        if target.is_file() and target.stat().st_mtime >= path.stat().st_mtime:
+            return target
+        from PIL import Image
+    except (ImportError, OSError):
+        return path
+    try:
+        with Image.open(path) as image:
+            width = max(1, round(image.width * scale))
+            height = max(1, round(image.height * scale))
+            resized = image.convert("RGB").resize((width, height), Image.LANCZOS)
+            resized.save(target)
+    except (OSError, ValueError):
+        return path
+    return target
+
+
 class FastReader:
     """先快后准的读图入口。"""
 
@@ -229,10 +285,13 @@ class FastReader:
 
     def read(self, path: str | Path, prompt: str = "", mode: str = "auto",
              max_tokens: int = 700, threshold: float = 0.18,
-             min_cjk: float = 0.45) -> dict[str, Any]:
+             min_cjk: float = 0.45, scale: float = 1.0) -> dict[str, Any]:
         """读一张图，返回 ``{text, source, ms, cached?, note?}``。
 
         ``source`` 是 ``ocr`` 或 ``vision``；``mode="auto"`` 才会升级。
+
+        ``scale>1`` 先把图放大再 OCR：Windows OCR 对小字号会丢笔画（``测试`` 读成
+        ``氵则试``、``是否`` 少个 ``是``），放大 2 倍基本能补回来。
 
         阈值定在 0.18 而不是更松：OCR 读中文正文几乎不出错（实测 score 0.1），
         但一旦混进代码、公式、被表格切碎的单元格，它就会改字（``too low`` →
@@ -243,10 +302,12 @@ class FastReader:
         if not image.is_file():
             raise vision.VisionUnavailable(f"图片不存在：{image}")
 
+        ocr_image = _scaled(image, scale) if scale and scale != 1.0 else image
+
         ocr: dict[str, Any] = {}
         if mode in ("auto", "ocr"):
             try:
-                ocr = self.daemon.read(image)
+                ocr = self.daemon.read(ocr_image)
             except (RuntimeError, OSError) as exc:
                 if mode == "ocr":
                     raise

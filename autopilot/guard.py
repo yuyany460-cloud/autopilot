@@ -210,6 +210,12 @@ class Guard:
                 if why:
                     return why
 
+        if name in ("launch_app", "open_path"):
+            # 这两个以前完全没过护栏：launch_app(target="shutdown.exe",
+            # args="/s /t 0") 能直接关机，open_path 打开 .bat 等于执行脚本。
+            blob = (f"{params.get('target') or params.get('path') or ''} "
+                    f"{params.get('args') or ''}")
+            return self.check_command(blob)
         if name == "kill_process":
             target = str(params.get("target") or params.get("name") or "").lower()
             protected = ("explorer", "winlogon", "csrss", "wininit", "services",

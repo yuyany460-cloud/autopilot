@@ -187,7 +187,11 @@ class Grab:
         changed = 0
         for i in range(0, len(a) - 4, stride):
             total += 1
-            if abs(a[i] - b[i]) > 12 or abs(a[i + 1] - b[i + 1]) > 12:
+            # BGRA：i=B、i+1=G、i+2=R。只比 B/G 时**红色变化完全看不见**，
+            # 红字、红色错误提示、红色高亮都会被判成"没变化"，wait_stable 于是
+            # 提前返回旧帧。多一次减法换正确性。
+            if (abs(a[i] - b[i]) > 12 or abs(a[i + 1] - b[i + 1]) > 12
+                    or abs(a[i + 2] - b[i + 2]) > 12):
                 changed += 1
         return changed / total if total else 0.0
 

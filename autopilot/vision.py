@@ -24,6 +24,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -213,7 +214,9 @@ def read_bytes(data: bytes, suffix: str = ".png", prompt: str = "",
 
     tmp = Path(tempfile.gettempdir()) / "autopilot-vision"
     tmp.mkdir(parents=True, exist_ok=True)
-    path = tmp / f"shot-{abs(hash(data)) & 0xFFFFFFFF:08x}{suffix}"
+    # 原来用 32 位 hash()：并发写同一内容时两个线程会互相踩（一个 finally
+    # 删掉文件，另一个正好在读）。内容 sha1 既唯一又稳定。
+    path = tmp / f"shot-{hashlib.sha1(data).hexdigest()[:16]}{suffix}"
     path.write_bytes(data)
     try:
         return read_image(path, prompt=prompt, workspace=workspace, max_tokens=max_tokens)

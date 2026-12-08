@@ -151,6 +151,9 @@ def _patch_screen(monkeypatch, seen: dict) -> None:
         rect = winapi.Rect(100, 50, 1599, 820)
 
     monkeypatch.setattr(actions.screen, "capture", lambda *a, **k: _FakeGrab())
+    # `_vision_window()` 会优先挑真实的 Edge 窗口（这台机器上就开着），测试必须把它
+    # 挡掉，否则结果取决于当前打开了哪些窗口——这条断言就成"看运气"了。
+    monkeypatch.setattr(windows, "list_windows", lambda: [])
     monkeypatch.setattr(windows, "get_foreground", lambda: _Win())
 
     def fake_read_bytes(data, suffix=".png", prompt="", workspace=None, max_tokens=0):

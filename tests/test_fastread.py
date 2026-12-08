@@ -187,3 +187,46 @@ def test_auto_escalates_when_text_looks_like_code(tmp_path, monkeypatch):
 
     assert res["source"] == "vision"
     assert len(calls) == 1
+
+def test_scaled_upscales_and_caches(tmp_path):
+    """放大件要有独立文件名并按 mtime 复用：同一张截图反复读不该反复缩放。"""
+    from PIL import Image
+
+    src = tmp_path / "small.png"
+    Image.new("RGB", (40, 20), "white").save(src)
+
+    big = fastread._scaled(src, 2.0)
+    assert big != src and big.is_file()
+    with Image.open(big) as im:
+        assert (im.width, im.height) == (80, 40)
+
+    first = big.stat().st_mtime_ns
+    assert fastread._scaled(src, 2.0) == big            # 第二次命中缓存
+    assert big.stat().st_mtime_ns == first
+
+
+def test_scaled_passes_through_when_disabled_or_unreadable(tmp_path):
+    """放大只是锦上添花，不能变成新的失败点。"""
+    assert fastread._scaled(tmp_path / "nope.png", 1.0) == tmp_path / "nope.png"
+    assert fastread._scaled(tmp_path / "nope.png", 2.0) == tmp_path / "nope.png"
+
+
+def test_read_hands_the_upscaled_file_to_ocr(tmp_path, monkeypatch):
+    """scale>1 时真正送给 OCR 的是放大件，而不是原图。"""
+    from pathlib import Path
+    from PIL import Image
+
+    reader = fastread.FastReader()
+    src = tmp_path / "q.png"
+    Image.new("RGB", (20, 10), "white").save(src)
+    seen = {}
+
+    def fake(path, lang=None):
+        seen["name"] = Path(path).name
+        return {"ok": True, "text": "这是一道干净的题目内容", "ms": 5}
+
+    monkeypatch.setattr(reader.daemon, "read", fake)
+    res = reader.read(src, scale=2.0)
+
+    assert res["source"] == "ocr"
+    assert seen["name"] == "q@2x.png"

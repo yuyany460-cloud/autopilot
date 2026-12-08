@@ -17,6 +17,7 @@ import base64
 import csv
 import ctypes
 import io
+import itertools
 import json
 import os
 import re
@@ -377,6 +378,36 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         head = "✅ 复核一致" if agree else "⚠️ **复核结果不一致，以复核为准**"
         return f"{head}\n复核结论：{verdict}（{res.elapsed_ms:.0f}ms）\n\n{body}"
 
+    def _vision_window(region: str) -> "windows.WindowInfo | None":
+        """挑"该看哪个窗口"。
+
+        以前直接用 ``windows.get_foreground()``，但自动化是**后台**跑的：浏览器窗口
+        被最小化/挪到屏幕外、前台常常是 DSH 或命令行窗口，于是"看屏幕"看到的是我们
+        自己的界面，模型只能瞎编。这里改成优先挑浏览器窗口（Edge），没有才退回前台。
+        """
+        if region != "window":
+            return None
+        cands = [
+            w for w in windows.list_windows()
+            if (w.process or "").lower().startswith("msedge")
+            and w.rect.width > 200 and w.rect.height > 150
+        ]
+        if cands:
+            cands.sort(key=lambda w: w.rect.width * w.rect.height, reverse=True)
+            return cands[0]
+        return windows.get_foreground()
+
+    def _unreadable(win: "windows.WindowInfo | None") -> str:
+        """窗口在屏幕外/最小化时，GDI 截图是黑的，提前说清楚。"""
+        if not win:
+            return "没找到可截图的窗口"
+        if getattr(win, "minimized", False):
+            return f"「{win.title or win.process}」现在是最小化的"
+        if (win.rect.right <= 0 or win.rect.bottom <= 0
+                or win.rect.left < -1000 or win.rect.top < -1000):
+            return f"「{win.title or win.process}」在屏幕外（窗口被挪走了）"
+        return ""
+
     @reg.action(
         "read_screen",
         "**用视觉模型看屏幕**（截图 → 模型）。自绘界面（游戏、UU加速器等）用 UIA 和 OCR "
@@ -386,18 +417,26 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
          P("prompt", "string", "想问什么；留空表示把界面上的文字和可点区域都描述出来",
            default="")],
         danger=Danger.SAFE, category="感知", mutates=False)
+
     def _read_screen(region: str = "window", prompt: str = "") -> str:
         grab = screen.capture()
         where = "整屏"
         origin = (0, 0)
         if region == "window":
-            fg = windows.get_foreground()
+            fg = _vision_window(region)
+            bad = _unreadable(fg)
+            if bad:
+                return f"⚠️ {bad}，截图拿不到内容。改用 browser_screenshot 或 browser_get_text。"
             if fg and fg.rect.width > 40 and fg.rect.height > 40:
-                origin = (max(0, fg.rect.left), max(0, fg.rect.top))
-                grab = screen.capture(winapi.Rect(
-                    origin[0], origin[1],
-                    min(grab.width, fg.rect.right), min(grab.height, fg.rect.bottom)))
-                where = f"前台窗口「{fg.title or fg.process}」"
+                where = f"窗口「{fg.title or fg.process}」"
+                got = _grab_from_window(fg)          # PrintWindow：不怕被遮挡
+                if got is not None:
+                    grab, origin = got, got.origin
+                else:                                # 兜底：真去抓屏幕像素
+                    origin = (max(0, fg.rect.left), max(0, fg.rect.top))
+                    grab = screen.capture(winapi.Rect(
+                        origin[0], origin[1],
+                        min(grab.width, fg.rect.right), min(grab.height, fg.rect.bottom)))
         question = str(prompt).strip() or (
             f"这张界面截图的实际像素尺寸是 {grab.width}x{grab.height}（左上角为 0,0）。"
             "把界面内容描述出来：列出可见的文字、按钮和可点击区域，"
@@ -422,15 +461,23 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         grab = screen.capture()
         target = "整屏"
         if region == "window":
-            fg = windows.get_foreground()
+            fg = _vision_window(region)
+            bad = _unreadable(fg)
+            if bad:
+                return f"⚠️ {bad}，OCR 拿不到内容。改用 browser_get_text 或 browser_eval。"
             if fg and fg.rect.width > 40 and fg.rect.height > 40:
-                grab = screen.capture(winapi.Rect(
-                    max(0, fg.rect.left), max(0, fg.rect.top),
-                    min(grab.width, fg.rect.right), min(grab.height, fg.rect.bottom)))
-                target = f"前台窗口「{fg.title or fg.process}」"
+                target = f"窗口「{fg.title or fg.process}」"
+                got = _grab_from_window(fg)          # PrintWindow：不怕被遮挡
+                if got is not None:
+                    grab = got
+                else:
+                    grab = screen.capture(winapi.Rect(
+                        max(0, fg.rect.left), max(0, fg.rect.top),
+                        min(grab.width, fg.rect.right), min(grab.height, fg.rect.bottom)))
         tmp = Path(tempfile.gettempdir()) / "autopilot-ps" / "ocr-action.png"
         tmp.parent.mkdir(parents=True, exist_ok=True)
-        grab.scaled(2200, 1400).save(tmp)
+        scaled = grab.scaled(2200, 1400) if grab.width < 1000 else grab
+        scaled.save(tmp)
         res = psbridge.bridge().ocr(tmp)
         if not res.get("ok"):
             return f"OCR 失败：{res.get('error')}"
@@ -843,9 +890,20 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         label = win.title or win.process
 
         if force:
-            windows.close_window(win.hwnd, force=True)
+            refused = False
+            try:
+                asked = windows.close_window(win.hwnd, force=True)
+            except Exception:  # noqa: BLE001 - 任何异常都要给出可读结果
+                asked = False
             time.sleep(0.4)
             gone = not winapi.is_window(win.hwnd)
+            if not asked and not gone:
+                refused = True
+            if refused:
+                name = (win.process or "").strip() or "该进程"
+                return (f"没有强制关闭「{label}」：{name} 属于系统外壳进程（资源管理器一类），"
+                        f"结束它会连带关掉桌面和任务栏。\n"
+                        f"建议：先让它自己关（不带 force），或只最小化窗口。")
             return (f"已强制关闭「{label}」"
                     + ("" if gone else "（窗口仍在，可能需要更长等待）")
                     + "。注意：强制关闭会丢弃该程序未保存的内容。")
@@ -1017,7 +1075,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
             if not overwrite:
                 raise FileExistsError(f"目标已存在（overwrite=false）：{d}")
             if d.is_dir():
-                shutil.rmtree(d)
+                _recycle(d)          # 覆盖目录先回收，别一上来就 rmtree
             else:
                 d.unlink()
         d.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,8 +1096,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         if p.is_dir():
             if not recursive:
                 raise IsADirectoryError(f"{p} 是目录，需要 recursive=true")
-            shutil.rmtree(p)
-            return f"已永久删除目录 {p}"
+            if permanent:
+                shutil.rmtree(p)
+                return f"已永久删除目录 {p}"
+            _recycle(p)
+            return f"已把目录 {p} 移入回收站"
         if permanent:
             p.unlink()
             return f"已永久删除文件 {p}"
@@ -2028,6 +2089,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
             "return JSON.stringify({found: true, count: hits.length,"
             "  x, y, width: r.width, height: r.height,"
             "  dpr: window.devicePixelRatio || 1,"
+            # 屏幕截图备胎要用：浏览器自己把标签栏/地址栏画在客户区里，
+            # 所以「客户区左上角」不是网页视口的左上角，差着一整条 chrome。
+            "  screenX: window.screenX, screenY: window.screenY,"
+            "  outerWidth: window.outerWidth, outerHeight: window.outerHeight,"
+            "  innerWidth: window.innerWidth, innerHeight: window.innerHeight,"
             "  preview: (el.innerText || '').replace(/\\s+/g, ' ').slice(0, 80)});"
             "})()"
         )
@@ -2074,11 +2140,14 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
                 raise RuntimeError("browser_read_element 需要 Pillow：pip install pillow") from exc
 
             img = Image.open(io.BytesIO(_b64.b64decode(data.get("base64") or ""))).convert("RGB")
-            dpr = float(info.get("dpr") or 1.0)
-            left = max(0, int(float(info["x"]) * dpr))
-            top = max(0, int(float(info["y"]) * dpr))
-            right = min(img.width, int((float(info["x"]) + float(info["width"])) * dpr))
-            bottom = min(img.height, int((float(info["y"]) + float(info["height"])) * dpr))
+            # 别用 dpr 换算：CDP 截图出来的位图**不一定**按 dpr 放大（实测 125% 缩放下
+            # 位图仍是 CSS 尺寸），乘 dpr 会把裁剪框整体推开、放大 1.25 倍，读第 N 题时
+            # 左边被切、下边带进第 N+1 题。用「位图宽 / 视口 CSS 宽」才是真实比例。
+            _scale = _css_scale(img.width, info)
+            left = max(0, int(float(info["x"]) * _scale))
+            top = max(0, int(float(info["y"]) * _scale))
+            right = min(img.width, int((float(info["x"]) + float(info["width"])) * _scale))
+            bottom = min(img.height, int((float(info["y"]) + float(info["height"])) * _scale))
             if right - left < 4 or bottom - top < 4:
                 return (f"元素在视口外或尺寸为 0，先滚动到可见处再读"
                         f"（rect={info.get('x')},{info.get('y')} "
@@ -2087,8 +2156,8 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
             crop = img.crop((left, top, right, bottom))
             # 截图只能拿到视口：元素比视口高/宽时会被**悄悄截掉一截**，
             # 读出来的公式就成了残的。宁可在结果里说清楚，也别让模型以为看到了全部。
-            cut = (int((float(info["y"]) + float(info["height"])) * dpr) > img.height
-                   or int((float(info["x"]) + float(info["width"])) * dpr) > img.width)
+            cut = (int((float(info["y"]) + float(info["height"])) * _scale) > img.height
+                   or int((float(info["x"]) + float(info["width"])) * _scale) > img.width)
             factor = float(zoom or 1.0)
             if factor > 0 and factor != 1.0:
                 crop = crop.resize((max(1, int(crop.width * factor)),
@@ -2096,7 +2165,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
 
             target = _path(ctx, path) if path else (
                 ctx.workspace / "var" / "shots"
-                / f"elem-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png")
+                / f"elem-{_stamp()}.png")
             target.parent.mkdir(parents=True, exist_ok=True)
             crop.save(target)
             size_note = f"{crop.width}x{crop.height}"
@@ -2843,18 +2912,122 @@ def _mark_shot(ok: bool, cooldown: float = 300.0) -> None:
     _shot_dead_until = 0.0 if ok else time.time() + cooldown
 
 
-def _screen_shot(ctx: ActionContext, info: dict[str, Any] | None = None) -> Path | None:
-    """不碰 CDP 的截图：截浏览器窗口，``info`` 给元素矩形时按它裁出来。
+def _viewport_origin(info: dict[str, Any]) -> tuple[float, float] | None:
+    """网页视口左上角在**屏幕**上的物理像素坐标（拿不到就返回 None）。
 
-    元素矩形是**网页视口坐标**，加上窗口客户区原点就是屏幕坐标（再乘 dpr 换成物理像素）。
-    这正是 CDP 截图管线卡死时的备胎——实测能正确读出超星那些"公式是图片"的题目。
-    代价：要求浏览器窗口可见，必要时会把它切到前台。
+    为什么不用 ``GetClientRect``：Chromium/Edge 自己画标签栏和地址栏，那个"客户区"
+    是从窗口顶边算的，里面含着整条 chrome。实测这窗口客户区顶边在 y=113，
+    而页面第一行文字在 y=285——差 172 px，按客户区裁出来的全是标签名和地址栏。
+    ``screenX/screenY`` + ``outer - inner`` 才是视口自己的原点（实测与截图吻合）。
+    """
+    keys = ("screenX", "screenY", "outerWidth", "outerHeight", "innerWidth", "innerHeight")
+    if not all(k in info for k in keys):
+        return None
+    try:
+        dpr = float(info.get("dpr") or 1.0)
+        left = float(info["screenX"]) + (float(info["outerWidth"]) - float(info["innerWidth"])) / 2.0
+        top = float(info["screenY"]) + (float(info["outerHeight"]) - float(info["innerHeight"]))
+    except (TypeError, ValueError):
+        return None
+    return left * dpr, top * dpr
+
+
+_SHOT_SEQ = itertools.count(1)
+
+
+def _stamp() -> str:
+    """截图文件名用的时间戳：毫秒 + 自增序号。
+
+    原来只到秒，同一秒连拍两张会写进同一个文件——后一张覆盖前一张，读图时
+    可能拿到上一张（我们每步截图不止一次，这个条件真会撞上）。
+    """
+    now = datetime.now()
+    return f"{now:%Y%m%d-%H%M%S}{now.microsecond // 1000:03d}-{next(_SHOT_SEQ) % 1000:03d}"
+
+
+def _css_scale(bitmap_w: int, info: dict[str, Any]) -> float:
+    """CSS 像素 → 位图像素 的比例。
+
+    不能直接用 ``dpr``：CDP 的 viewport 截图在 125% 缩放下仍是 CSS 尺寸，而
+    PrintWindow 拿的是物理像素——只有按「位图宽 / innerWidth」算才两种都成立。
+    """
+    try:
+        inner = float(info.get("innerWidth") or 0.0)
+    except (TypeError, ValueError):
+        inner = 0.0
+    if inner <= 0 or bitmap_w <= 0:
+        try:
+            return float(info.get("dpr") or 1.0)
+        except (TypeError, ValueError):
+            return 1.0
+    return bitmap_w / inner
+
+
+def _grab_from_window(win: Any) -> Any:
+    """向窗口要像素（``PrintWindow`` + ``PW_RENDERFULLCONTENT``），返回 ``screen.Grab``。
+
+    比 ``screen.capture(rect)`` 好在**不受遮挡影响**：窗口被别的窗口压住、甚至部分
+    在屏幕外，拿到的仍是它自己的内容——后台自动化读图就是靠这个，不必抢前台。
+    失败（老系统没有 PrintWindow、DWM 不给画）返回 ``None``，调用方退回截屏。
+    """
+    try:
+        got = winapi.print_window_bgra(win.hwnd)
+    except Exception:                                # noqa: BLE001 - 老系统没有 PrintWindow
+        return None
+    if not got:
+        return None
+    width, height, bgra = got
+    if width < 8 or height < 8 or len(bgra) != width * height * 4:
+        return None
+    # PrintWindow 失败时常回全黑：抽一小撮像素看看有没有内容
+    step = max(4, (width * height * 4) // 4096)
+    if max(bgra[::step] or b"\x00") < 8:
+        return None
+    # origin 记成**客户区左上角的屏幕坐标**：读图结果里的"图内坐标 + origin = 屏幕坐标"
+    # 就是靠它换算的，写成 (0,0) 会让模型把图内坐标当屏幕坐标去点。
+    try:
+        origin = winapi.client_origin(win.hwnd)
+    except Exception:                                # noqa: BLE001 - 拿不到就当整屏
+        origin = (0, 0)
+    return screen.Grab(origin, width, height, bgra)
+
+
+def _screen_shot(ctx: ActionContext, info: dict[str, Any] | None = None) -> Path | None:
+    """不碰 CDP 的截图：优先**向窗口要像素**，拿不到才退回"把屏幕裁一块"。
+
+    ``info`` 给元素矩形时是**网页视口 CSS 坐标**，按 ``_css_scale`` 换成位图像素后裁剪。
+    两条路都不需要元素在屏幕上的绝对位置，所以窗口在后台、被遮挡也能读。
     """
     win = next((c for c in windows.list_windows()
                 if "msedge" in (c.process or "").lower()
                 or "chrome" in (c.process or "").lower()), None)
     if win is None:
         return None
+
+    target = (ctx.workspace / "var" / "shots"
+              / f"screen-{_stamp()}.png")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    grab = _grab_from_window(win)
+    if grab is not None:
+        if info is None:
+            target.write_bytes(grab.to_bytes("png"))
+            return target
+        wd, ht = float(info.get("width") or 0.0), float(info.get("height") or 0.0)
+        x, y = float(info.get("x") or 0.0), float(info.get("y") or 0.0)
+        if wd < 4 or ht < 4:
+            return None
+        scale = _css_scale(grab.width, info)
+        left = max(0, int(x * scale))
+        top = max(0, int(y * scale))
+        right = min(grab.width, int((x + wd) * scale))
+        bottom = min(grab.height, int((y + ht) * scale))
+        if right - left < 4 or bottom - top < 4:
+            return None
+        grab.to_pil().crop((left, top, right, bottom)).save(target)
+        return target
+
+    # ---- 兜底：老办法（要求窗口可见、会被遮挡影响）----
     if not win.foreground:
         windows.focus_window(win.hwnd)          # 否则截到的是挡在前面的窗口
         time.sleep(0.35)
@@ -2867,19 +3040,33 @@ def _screen_shot(ctx: ActionContext, info: dict[str, Any] | None = None) -> Path
         wd, ht = float(info.get("width") or 0.0), float(info.get("height") or 0.0)
         if wd < 4 or ht < 4:
             return None
-        ox, oy = winapi.client_origin(win.hwnd)
-        left, top = max(rect.left, int(ox + x * dpr)), max(rect.top, int(oy + y * dpr))
-        right = min(rect.right, left + max(4, int(wd * dpr)))
-        bottom = min(rect.bottom, top + max(4, int(ht * dpr)))
-        if right - left < 4 or bottom - top < 4:
-            return None
-        rect = winapi.Rect(left, top, right, bottom)
+        origin = _viewport_origin(info)
+        if origin is not None:
+            base_x, base_y = origin
+            try:
+                vw = float(info.get("innerWidth") or 0.0) * dpr
+                vh = float(info.get("innerHeight") or 0.0) * dpr
+            except (TypeError, ValueError):
+                vw = vh = 0.0
+            left = max(base_x, base_x + x * dpr)
+            top = max(base_y, base_y + y * dpr)
+            right = min(base_x + vw if vw > 0 else rect.right,
+                        base_x + (x + wd) * dpr)
+            bottom = min(base_y + vh if vh > 0 else rect.bottom,
+                         base_y + (y + ht) * dpr)
+            if right - left < 4 or bottom - top < 4:
+                return None
+            rect = winapi.Rect(int(left), int(top), int(right), int(bottom))
+        else:
+            base_x, base_y = winapi.client_origin(win.hwnd)
+            left, top = max(0, int(base_x + x * dpr)), max(0, int(base_y + y * dpr))
+            right = min(rect.right, left + max(4, int(wd * dpr)))
+            bottom = min(rect.bottom, top + max(4, int(ht * dpr)))
+            if right - left < 4 or bottom - top < 4:
+                return None
+            rect = winapi.Rect(left, top, right, bottom)
     if rect.width < 8 or rect.height < 8:
         return None
-
-    target = (ctx.workspace / "var" / "shots"
-              / f"screen-{datetime.now().strftime('%Y%m%d-%H%M%S')}.png")
-    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(screen.capture(rect).to_bytes("png"))
     return target
 
@@ -2910,9 +3097,16 @@ def _fast_reader(workspace: Any) -> Any:
 
 
 def _fast_read(ctx: ActionContext, target: Path, prompt: str = "",
-               mode: str = "auto", max_chars: int = 2000) -> tuple[str, str]:
-    """返回 ``(给模型看的标签行, 文本)``。OCR 判为乱码时内部会自动升级到视觉模型。"""
-    res = _fast_reader(ctx.workspace).read(target, prompt=prompt, mode=mode)
+               mode: str = "auto", max_chars: int = 2000,
+               scale: float = 2.0) -> tuple[str, str]:
+    """返回 ``(给模型看的标签行, 文本)``。OCR 判为乱码时内部会自动升级到视觉模型。
+
+    ``scale=2`` 是实测出来的：网页小字（约 16 px）直接 OCR 会丢笔画，``测试`` 变成
+    ``氵则试``、``是否`` 少个 ``是``——这种错既不触发乱码判定，也没法靠提示词纠回来，
+    而它已经改变了题面的意思。放大 2 倍后错字基本消失，只多花几十毫秒。
+    """
+    res = _fast_reader(ctx.workspace).read(target, prompt=prompt, mode=mode,
+                                           scale=scale)
     label = ("系统 OCR（常驻进程，快）" if res["source"] == "ocr"
              else "视觉模型（准）")
     note = res.get("note") or ""

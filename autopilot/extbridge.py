@@ -29,12 +29,16 @@ import hashlib
 import json
 import socket
 import struct
+import sys
 import threading
 import time
 from typing import Any
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 DEFAULT_PORT = 8849
+# 常驻服务（autopilot bridge）的控制端口。扩展连 8849，命令行进程连 8850 转发，
+# 这样"桥"可以只存在一份，而不必随着每条命令的进程生灭。
+CONTROL_PORT = 8850
 # 单条命令的默认超时。截图、导航这类会慢一些，调用方可以自己传。
 DEFAULT_TIMEOUT = 30.0
 
@@ -45,6 +49,34 @@ _DIAG_LOCK = threading.Lock()
 
 class BridgeError(RuntimeError):
     """桥接不可用，或者扩展那边执行失败。"""
+
+
+def _bind_listener(host: str, port: int, backlog: int,
+                   timeout: float = 1.0) -> socket.socket:
+    """在指定端口上开一个**独占**的监听 socket。
+
+    Windows 的 ``SO_REUSEADDR`` 语义和 Linux 相反：它不是"允许快速重绑"，
+    而是"允许别的进程抢占同一个端口"。两边都设了它，常驻桥和命令行进程就会
+    **同时绑上 8849**，连接被随机分给其中一个——常驻桥明明连着扩展，命令行
+    却报"没有受控浏览器"。这里改用 ``SO_EXCLUSIVEADDRUSE``，第二个 bind 直接
+    失败，调用方据此转去控制端口。
+    """
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if sys.platform == "win32":
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        srv.bind((host, port))
+        srv.listen(backlog)
+        srv.settimeout(timeout)
+    except OSError:
+        try:
+            srv.close()
+        except OSError:
+            pass
+        raise
+    return srv
 
 
 # --------------------------------------------------------------------------
@@ -62,15 +94,22 @@ class _Conn:
 
     def __init__(self, sock: socket.socket) -> None:
         self.sock = sock
-        self.buf = b""
+        self.buf = bytearray()
 
     def take(self, n: int) -> bytes:
+        """取够 n 字节。
+
+        ``buf`` 用 ``bytearray``：``bytes += chunk`` 每次重新分配并整段复制，
+        一帧 3~4 MB 的截图要 recv 上千次，累计 memcpy 到 GB 量级——大截图慢的
+        原因之一。bytearray 的 ``+=`` 是摊还 O(1)，切片删除也是原地搬移。
+        """
         while len(self.buf) < n:
             chunk = self.sock.recv(max(4096, n - len(self.buf)))
             if not chunk:
                 raise ConnectionError("连接已关闭")
             self.buf += chunk
-        out, self.buf = self.buf[:n], self.buf[n:]
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
         return out
 
     def read_until(self, marker: bytes, limit: int = 65536) -> bytes:
@@ -196,11 +235,7 @@ class ExtensionBridge:
         if self._server is not None:
             return True
         try:
-            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            srv.bind((self.host, self.port))
-            srv.listen(4)
-            srv.settimeout(1.0)
+            srv = _bind_listener(self.host, self.port, backlog=4)
         except OSError as exc:
             self.last_error = f"端口 {self.port} 无法监听：{exc}"
             return False
@@ -375,12 +410,202 @@ class ExtensionBridge:
         return data.get("result")
 
 
-_BRIDGE: ExtensionBridge | None = None
+# --------------------------------------------------------------------------
+# 常驻服务 + 命令行代理
+# --------------------------------------------------------------------------
+
+
+def _ctl_port(port: int | None = None) -> int:
+    """控制端口：显式环境变量 > 扩展端口 +1 > 默认。"""
+    import os
+
+    raw = os.environ.get("AUTOPILOT_CTL_PORT")
+    if raw:
+        try:
+            return int(raw)
+        except ValueError:
+            pass
+    if port is not None:
+        return int(port) + 1
+    return CONTROL_PORT
+
+
+class ProxyBridge:
+    """8849 被常驻服务占着时，命令行进程用这个把命令转发过去。
+
+    对外接口和 :class:`ExtensionBridge` 对齐（``connected`` / ``call`` / ``status``），
+    ``actions.py`` 那边一行都不用改。
+    """
+
+    is_proxy = True
+
+    def __init__(self, ctl_port: int = CONTROL_PORT, port: int = DEFAULT_PORT) -> None:
+        self.port = int(port)
+        self.ctl_port = int(ctl_port)
+        self.hello: dict[str, Any] = {}
+        self.connected_at = 0.0
+        self.last_error = ""
+        self._cache_v = False
+        self._cache_t = 0.0
+
+    def _req(self, payload: dict[str, Any], timeout: float = 10.0) -> dict[str, Any] | None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(max(0.5, float(timeout)))
+        try:
+            sock.connect(("127.0.0.1", self.ctl_port))
+            sock.sendall(json.dumps(payload, ensure_ascii=False).encode("utf-8") + b"\n")
+            buf = bytearray()
+            while True:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if buf.endswith(b"\n"):
+                    break
+                if len(buf) > 64 * 1024 * 1024:      # 截图 base64 再大也到不了
+                    return None
+            text = bytes(buf).strip()
+            return json.loads(text.decode("utf-8")) if text else None
+        except (OSError, ValueError):
+            return None
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    @property
+    def connected(self) -> bool:
+        now = time.time()
+        if now - self._cache_t < 0.4:              # wait_ready 每 0.2s 问一次，别打爆
+            return self._cache_v
+        r = self._req({"op": "__ping"}, timeout=1.5)
+        self._cache_v = bool(r and r.get("connected"))
+        self._cache_t = now
+        if r:
+            self.hello = r.get("hello") or self.hello
+            self.last_error = r.get("last_error") or ""
+        else:
+            self.last_error = f"控制端口 {self.ctl_port} 无响应"
+        return self._cache_v
+
+    def status(self) -> dict[str, Any]:
+        r = self._req({"op": "__status"}, timeout=3.0)
+        if r and r.get("ok"):
+            return r.get("result") or {}
+        return {"listening": False, "connected": False, "port": self.port,
+                "connected_for": 0, "hello": {}, "last_error": self.last_error,
+                "diagnostics": []}
+
+    def start(self) -> bool:
+        return True
+
+    def stop(self) -> None:
+        return None
+
+    def call(self, op: str, params: dict[str, Any] | None = None,
+             timeout: float = DEFAULT_TIMEOUT) -> Any:
+        r = self._req({"op": "__call", "name": op, "params": params or {},
+                       "timeout": float(timeout)}, timeout=float(timeout) + 10.0)
+        if r is None:
+            raise BridgeError(f"连不上常驻桥（控制端口 {self.ctl_port}）")
+        if not r.get("ok"):
+            raise BridgeError(str(r.get("error") or f"{op} 执行失败"))
+        return r.get("result")
+
+
+class ControlServer:
+    """常驻服务在 8850 上收命令行请求，代为转发给扩展。"""
+
+    def __init__(self, target: ExtensionBridge, port: int = CONTROL_PORT) -> None:
+        self.target = target
+        self.port = int(port)
+        self._sock: socket.socket | None = None
+        self._thread: threading.Thread | None = None
+        self.last_error = ""
+
+    def start(self) -> bool:
+        try:
+            srv = _bind_listener("127.0.0.1", self.port, backlog=16)
+        except OSError as exc:
+            self.last_error = f"控制端口 {self.port} 无法监听：{exc}"
+            return False
+        self._sock = srv
+        self._thread = threading.Thread(target=self._loop, name="autopilot-ctl",
+                                        daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self) -> None:
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def _loop(self) -> None:
+        while self._sock is not None:
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            conn.settimeout(None)
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn: socket.socket) -> None:
+        try:
+            buf = bytearray()
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                buf += chunk
+                if b"\n" in buf:
+                    break
+            req = json.loads(bytes(buf).split(b"\n", 1)[0].decode("utf-8"))
+            op = req.get("op")
+            if op == "__ping":
+                out = {"ok": True, "connected": self.target.connected,
+                       "hello": dict(self.target.hello),
+                       "last_error": self.target.last_error}
+            elif op == "__status":
+                out = {"ok": True, "result": self.target.status()}
+            elif op == "__call":
+                try:
+                    res = self.target.call(
+                        str(req.get("name") or ""), req.get("params") or {},
+                        timeout=float(req.get("timeout") or DEFAULT_TIMEOUT))
+                    out = {"ok": True, "result": res}
+                except BridgeError as exc:
+                    out = {"ok": False, "error": str(exc)}
+                except Exception as exc:            # noqa: BLE001
+                    out = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                out = {"ok": False, "error": f"未知控制指令 {op!r}"}
+            conn.sendall(json.dumps(out, ensure_ascii=False).encode("utf-8") + b"\n")
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+_BRIDGE: ExtensionBridge | ProxyBridge | None = None
 _BRIDGE_LOCK = threading.Lock()
 
 
-def bridge(port: int | None = None) -> ExtensionBridge:
-    """进程级共享的桥。首次调用时开始监听（失败也不抛，只是连不上）。"""
+def bridge(port: int | None = None) -> ExtensionBridge | ProxyBridge:
+    """进程级共享的桥。
+
+    首选自己开监听（临时桥，命令结束即消失）。端口被占时说明常驻服务
+    （``autopilot bridge``）在跑，于是改用控制端口转发——这样扩展那条连接
+    始终挂在常驻进程上，不会随命令生灭，也就没有"重连窗口期"可踩。
+    """
     global _BRIDGE
     with _BRIDGE_LOCK:
         if _BRIDGE is None:
@@ -388,9 +613,62 @@ def bridge(port: int | None = None) -> ExtensionBridge:
 
             want = port if port is not None else int(os.environ.get("AUTOPILOT_EXT_PORT")
                                                     or DEFAULT_PORT)
-            _BRIDGE = ExtensionBridge(port=want)
-            _BRIDGE.start()
+            local = ExtensionBridge(port=want)
+            if local.start():
+                _BRIDGE = local
+            else:
+                proxy = ProxyBridge(ctl_port=_ctl_port(want), port=want)
+                if proxy._req({"op": "__ping"}, timeout=2.0) is not None:
+                    _BRIDGE = proxy
+                else:
+                    # 端口被别的程序占着，又没有控制端口：保持原样（只是连不上）。
+                    _BRIDGE = local
         return _BRIDGE
+
+
+def serve_forever(port: int | None = None, ctl_port: int | None = None,
+                  log: Any = None) -> int:
+    """常驻：守住扩展端口等连入，并在控制端口上给命令行转发命令。"""
+    import os
+
+    want = port if port is not None else int(os.environ.get("AUTOPILOT_EXT_PORT")
+                                             or DEFAULT_PORT)
+    say = log or (lambda msg: None)
+
+    b = ExtensionBridge(port=want)
+    probe = ProxyBridge(ctl_port=_ctl_port(want), port=want)
+    # 可能正好有某条命令临时占着端口，退避重试直到拿到。最多等 2 分钟。
+    for attempt in range(120):
+        if b.start():
+            break
+        # 占着端口的是我们自己（重复启动，比如登录时又跑了一次）——直接退出。
+        if probe._req({"op": "__ping"}, timeout=1.5) is not None:
+            say(f"常驻桥已在运行（控制端口 {probe.ctl_port}），本进程退出")
+            return 0
+        if attempt == 0:
+            say(f"端口 {want} 被占用，等待释放…")
+        time.sleep(1.0)
+    else:
+        say(f"拿不到端口 {want}：{b.last_error}")
+        return 1
+
+    ctl = ControlServer(b, _ctl_port(want))
+    if not ctl.start():
+        say(f"控制端口起不来：{ctl.last_error}")
+        b.stop()
+        return 1
+
+    say(f"扩展桥常驻中：扩展 ws://127.0.0.1:{want}/ ，命令行转发 127.0.0.1:{ctl.port}")
+    try:
+        while True:
+            time.sleep(3600)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        ctl.stop()
+        b.stop()
+        say("扩展桥已停止")
+    return 0
 
 
 def connected() -> bool:

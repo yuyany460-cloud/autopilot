@@ -20,3 +20,9 @@ htmlcov/
 .vscode/
 .idea/
 *.swp
+
+# 本地备份 / 打包
+*.bak
+*.bak[0-9]*
+*.zip
+*.7z

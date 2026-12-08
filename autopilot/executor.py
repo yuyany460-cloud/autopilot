@@ -21,6 +21,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+# 历史最多留多少步（更早的整条丢弃）。
+HISTORY_LIMIT = 200
+# 只给最近几步保留位图，够"动作执行完再看一眼"和异常排查用。
+KEEP_SNAPSHOT_IMAGES = 2
+
 from .context import ActionContext
 from .guard import Decision
 from .killswitch import EmergencyStop
@@ -253,9 +258,29 @@ class Executor:
     def _finish(self, result: ActionResult, record: bool = True) -> ActionResult:
         result.ms = result.ms or 0.0
         self.history.append(result)
+        self._retain_history()
         if record:
             self.audit.write(result.as_dict())
         return result
+
+    def _retain_history(self) -> None:
+        """限制历史长度，并释放旧快照里的整屏位图。
+
+        为什么要释放：1920x1200 的 BGRA 原始像素是 9.2 MB（``screen.Grab``
+        里那个 ``bgra`` 就是这个 bytes）。Snapshot 跟着 ActionResult 进历史，
+        而默认 ``auto_observe='full'`` 每一步都截全屏——不释放的话 50 步就是
+        460 MB，100 步接近 1 GB。
+
+        为什么可以释放：读 ``snapshot.image`` 的只有 ``agent.py`` 的
+        ``_ask_with_image()``，它只用**当前**快照；``cli`` 用的是
+        ``snapshot.image_path``。旧历史里的位图没人读。
+        """
+        if len(self.history) > HISTORY_LIMIT:
+            del self.history[:-HISTORY_LIMIT]
+        for item in self.history[:-KEEP_SNAPSHOT_IMAGES]:
+            snap = getattr(item, "snapshot", None)
+            if snap is not None and getattr(snap, "image", None) is not None:
+                snap.image = None
 
     # -- 批量 ------------------------------------------------------------
     def run_steps(self, steps: list[dict[str, Any]],
