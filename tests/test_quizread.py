@@ -232,3 +232,24 @@ def test_formula_from_dom_keeps_formulas(text: str) -> None:
     from autopilot.actions import _formula_from_dom
 
     assert _formula_from_dom(text), f"{text!r} 是公式，应该直接采用"
+
+
+# --- prepare_images：文件名不能当公式写进题干 -------------------------
+
+
+def test_prepare_images_rejects_filename_alts(tmp_path) -> None:
+    """alt="equation_1.png" 这类是文件名，不能占掉 DOM 直读名额、跳过视觉识别。"""
+    problems = [{"label": "1-1", "options": [], "blocks": [
+        {"kind": "img", "index": 1, "alt": "equation_1.png", "src": ""},
+        {"kind": "img", "index": 2, "alt": "a<b.png", "src": ""},
+        {"kind": "img", "index": 3, "alt": "\\frac{1}{2}", "src": ""},
+    ]}]
+    stats = quizread.prepare_images(None, problems, tmp_path)
+    blocks = problems[0]["blocks"]
+
+    assert blocks[0].get("text", "") == "" and blocks[1].get("text", "") == "", \
+        "文件名不该被当成公式"
+    assert blocks[2]["text"] and blocks[2]["source"] == "dom", "真公式应直接采用"
+    assert stats["dom_tex"] == 1
+    assert stats["alt_rejected"] == 2
+    assert stats["alt_samples"] == ["equation_1.png", "a<b.png"], "要留下原值方便排查"

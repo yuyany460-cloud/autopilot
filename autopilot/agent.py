@@ -55,6 +55,51 @@ CLICK_ACTIONS = {"click", "double_click", "right_click", "drag", "scroll",
 CONTEXT_CHAR_BUDGET = 90_000
 CONTEXT_TRIM_TARGET = 0.30
 
+# --------------------------------------------------------------------------
+# 工具 schema 按阶段裁剪
+#
+# 全量 71 个动作的 schema ≈ 29k 字符（≈14.7k token），而一次任务通常只用得到
+# 其中一个领域。答题/网页类任务只发"感知 + 浏览器 + 收尾"就够，省下的输入
+# 既少花钱也少给模型干扰项。判据只看目标文本，不猜页面。
+# --------------------------------------------------------------------------
+TOOL_PROFILES: dict[str, set[str] | None] = {
+    "all": None,
+    "browser": {"感知", "浏览器", "控制", "鼠标", "键盘"},
+    "quiz": {"感知", "浏览器", "控制"},
+    "files": {"感知", "文件", "系统", "控制", "剪贴板"},
+}
+
+# 任何子集都必须保留的动作：少了它们，模型会退化成瞎点或无法求助/收尾。
+CORE_TOOL_NAMES = {"ask_human", "browser_eval", "browser_get_text",
+                   "read_screen", "browser_screenshot", "finish"}
+
+# 目标里出现这些词，说明是"网页答题"一类任务，走 quiz 子集
+QUIZ_GOAL_HINTS = ("网页", "作业", "考试", "题", "提交",
+                   "quiz", "exam", "homework", "submit")
+
+
+def _tool_names(registry: Any, profile: str, goal: str) -> set[str] | None:
+    """按配置算出要发的动作名；``None`` 表示全量。
+
+    测试替身/自定义注册表没有 ``all()`` 时返回 ``None``，保持原来的全量行为，
+    不让裁剪逻辑影响它们。
+    """
+    name = str(profile or "auto").strip().lower()
+    if name in ("", "auto"):
+        text = str(goal or "").lower()
+        name = "quiz" if any(hint in text for hint in QUIZ_GOAL_HINTS) else "all"
+    categories = TOOL_PROFILES.get(name)
+    if categories is None:
+        return None
+    actions = getattr(registry, "all", None)
+    if not callable(actions):
+        return None
+    items = list(actions())
+    names = {item.name for item in items
+             if getattr(item, "category", "") in categories}
+    names |= CORE_TOOL_NAMES & {item.name for item in items}
+    return names
+
 
 def _history_chars(messages: list[dict[str, Any]]) -> int:
     """粗略估算一段对话的字符数，用来判断要不要裁剪。"""
@@ -88,6 +133,8 @@ class AgentConfig:
     save_initial_screenshot: bool = True
     step_pause: float = 0.0            # 每步之间的强制停顿，便于人观察
     system_prompt: str = prompts.SYSTEM_PROMPT
+    # 工具 schema 子集：auto|browser|quiz|files|all。auto 按目标文本自动选。
+    tools_profile: str = "auto"
 
 
 @dataclass
@@ -167,7 +214,8 @@ class Agent:
             yield self._emit("observation", text=snapshot.render(), step=0,
                              snapshot=snapshot.as_dict())
 
-        tools = self.executor.registry.openai_tools(allow_danger=cfg.allow_danger)
+        only = _tool_names(self.executor.registry, cfg.tools_profile, cfg.goal)
+        tools = self.executor.registry.openai_tools(allow_danger=cfg.allow_danger, only=only)
         yield self._emit("tools", count=len(tools),
                          names=[t["function"]["name"] for t in tools])
 

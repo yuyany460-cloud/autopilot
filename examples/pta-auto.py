@@ -1175,25 +1175,39 @@ def _make_client(model: str = "", temperature: float = 0.0, max_tokens: int = 40
 
 def _chat_with_retry(cfg, messages: list[dict], max_tokens: int = 4096,
                      temperature: float = 0.0):
-    """发一轮对话；**内容为空时关掉思考模式重试一次**。
+    """发一轮对话；**内容为空或被截断时关掉思考模式重试一次**。
 
     实测坑：deepseek 系列默认开思考，思维链按 completion token 计费。
     ``max_tokens`` 给小了（比如单题 1024）会出现"推理把额度吃光、``content``
     返回空字符串"，上层看到的就是「模型没有返回 JSON：（空）」——
     一次任务白跑。关掉思考重发几乎必定拿到答案。
+
+    另一种失败更隐蔽：``content`` 有内容，但 ``finish_reason=length``——
+    JSON 被从中间截断，解析必然失败。这种也重试；仍然截断就明确报错，
+    不能再当作成功往下走。
     """
     import dataclasses
 
     from autopilot.llm import LLMClient
 
+    def truncated(response) -> bool:
+        return str(getattr(response, "finish_reason", "") or "").lower() in (
+            "length", "max_tokens")
+
     response = LLMClient(cfg, workspace=ROOT).chat(
         messages, temperature=temperature, max_tokens=max_tokens)
-    if (response.content or "").strip():
+    if (response.content or "").strip() and not truncated(response):
         return response
     retry_cfg = dataclasses.replace(
         cfg, extra_body={**(cfg.extra_body or {}), "thinking": {"type": "disabled"}})
-    return LLMClient(retry_cfg, workspace=ROOT).chat(
+    retry = LLMClient(retry_cfg, workspace=ROOT).chat(
         messages, temperature=temperature, max_tokens=max_tokens)
+    if truncated(retry):
+        raise RuntimeError(
+            f"模型输出被截断（finish_reason={retry.finish_reason!r}，"
+            f"usage={retry.usage}，已收 {len(retry.content or '')} 字符）；"
+            f"减少每批题量或调大 max_tokens 后重试")
+    return retry
 
 
 def review_choice_answers(data: dict, answers: list[dict], model: str = "") -> tuple[dict, int]:
@@ -1251,6 +1265,55 @@ def review_choice_answers(data: dict, answers: list[dict], model: str = "") -> t
     return reviewed, missing
 
 
+# 一次发整卷很容易撞上输出上限（50 题单选实测曾成功，但再长就会截断）。
+# 分批后单批失败只丢那一批，不会整卷归零。
+CHOICE_BATCH_SIZE = 8
+PROGRAM_BATCH_SIZE = 3
+CHOICE_MAX_TOKENS = 8192
+PROGRAM_MAX_TOKENS = 16000
+
+
+def _batches(items: list, size: int) -> list[list]:
+    size = max(1, int(size))
+    return [items[i:i + size] for i in range(0, len(items), size)]
+
+
+def _solve_in_batches(cfg, data: dict, items: list, builder, system: str,
+                      max_tokens: int, batch_size: int, kind: str
+                      ) -> tuple[list[dict], int, int, list[str]]:
+    """分批问模型；返回 ``(答案, 输入 token, 输出 token, 失败描述)``。"""
+    answers: list[dict] = []
+    total_in = total_out = 0
+    failures: list[str] = []
+    for number, batch in enumerate(_batches(items, batch_size), 1):
+        payload = {**data, "problems": batch, "count": len(batch)}
+        print(f"  {kind}第 {number} 批：{len(batch)} 题…")
+        try:
+            resp = _chat_with_retry(cfg, [
+                {"role": "system", "content": system},
+                {"role": "user", "content": builder(payload)}], max_tokens=max_tokens)
+        except Exception as exc:
+            message = f"{kind}第 {number} 批（{len(batch)} 题）失败：{exc}"
+            failures.append(message)
+            print(f"    ⚠ {message}")
+            continue
+        total_in += (resp.usage or {}).get("prompt_tokens", 0)
+        total_out += (resp.usage or {}).get("completion_tokens", 0)
+        try:
+            part = parse_solve_output(resp.content)
+        except Exception as exc:
+            message = f"{kind}第 {number} 批解析失败：{exc}"
+            failures.append(message)
+            print(f"    ⚠ {message}\n      回复开头：{resp.content[:200]}")
+            continue
+        if kind == "编程题":
+            for item in part:
+                item["type"] = "program"
+        answers += part
+        print(f"    拿到 {len(part)} 题")
+    return answers, total_in, total_out, failures
+
+
 def cmd_solve(args) -> int:
     qfile = OUT_DIR / "questions.json"
     if not qfile.is_file():
@@ -1273,40 +1336,38 @@ def cmd_solve(args) -> int:
 
     answers: list[dict] = []
     total_in = total_out = 0
+    failures: list[str] = []
 
-    # 一次调用解决所有题目；编程题代码量大，给更宽的 max_tokens
+    # 分批发送：单批失败只影响那一批，已成功的答案保留。
     if choice_todo:
-        print(f"把 {len(choice_todo)} 道单选题发给 {cfg.model}（一次调用，题干全文）…")
-        resp = _chat_with_retry(cfg, [
-            {"role": "system", "content": SOLVE_SYSTEM},
-            {"role": "user", "content": build_solve_prompt(data)}], max_tokens=4096)
-        total_in += (resp.usage or {}).get("prompt_tokens", 0)
-        total_out += (resp.usage or {}).get("completion_tokens", 0)
-        try:
-            answers += parse_solve_output(resp.content)
-        except Exception as exc:
-            print(f"单选题解析失败：{exc}\n{resp.content[:400]}")
-            return 1
-        print(f"  {len(answers)} 题，输入 {(resp.usage or {}).get('prompt_tokens', 0)} "
-              f"/ 输出 {(resp.usage or {}).get('completion_tokens', 0)} tokens")
+        print(f"把 {len(choice_todo)} 道单选题发给 {cfg.model}"
+              f"（分批，每批 ≤ {CHOICE_BATCH_SIZE} 题）…")
+        got, used_in, used_out, failed = _solve_in_batches(
+            cfg, data, choice_todo, build_solve_prompt, SOLVE_SYSTEM,
+            CHOICE_MAX_TOKENS, CHOICE_BATCH_SIZE, "单选题")
+        answers += got
+        total_in += used_in
+        total_out += used_out
+        failures += failed
 
     if program_todo:
-        print(f"把 {len(program_todo)} 道编程题发给 {cfg.model}（一次调用，代码量大）…")
-        resp = _chat_with_retry(cfg, [
-            {"role": "system", "content": PROGRAM_SOLVE_SYSTEM},
-            {"role": "user", "content": build_program_prompt(data)}], max_tokens=16000)
-        total_in += (resp.usage or {}).get("prompt_tokens", 0)
-        total_out += (resp.usage or {}).get("completion_tokens", 0)
-        try:
-            prog = parse_solve_output(resp.content)
-        except Exception as exc:
-            print(f"编程题解析失败：{exc}\n{resp.content[:600]}")
-            return 1
-        for item in prog:
-            item["type"] = "program"
-        answers += prog
-        print(f"  {len(prog)} 题，输入 {(resp.usage or {}).get('prompt_tokens', 0)} "
-              f"/ 输出 {(resp.usage or {}).get('completion_tokens', 0)} tokens")
+        print(f"把 {len(program_todo)} 道编程题发给 {cfg.model}"
+              f"（分批，每批 ≤ {PROGRAM_BATCH_SIZE} 题）…")
+        got, used_in, used_out, failed = _solve_in_batches(
+            cfg, data, program_todo, build_program_prompt, PROGRAM_SOLVE_SYSTEM,
+            PROGRAM_MAX_TOKENS, PROGRAM_BATCH_SIZE, "编程题")
+        answers += got
+        total_in += used_in
+        total_out += used_out
+        failures += failed
+
+    if failures:
+        print("\n⚠ 有批次失败，对应题目会留空（不会瞎填）：")
+        for message in failures:
+            print(f"  - {message}")
+    if not answers:
+        print("\n所有批次都失败了，没有可写入的答案。")
+        return 1
 
     print(f"合计：输入 {total_in} / 输出 {total_out} tokens")
 

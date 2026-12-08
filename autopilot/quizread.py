@@ -52,13 +52,19 @@ EXTRACT_JS = r"""
   const numId = e => e && e.id && /^\d+$/.test(e.id) ? e.id : null;
 
   // ---- 数学元数据：优先拿现成的 LaTeX，拿不到才算图片 ----
+  // 判据必须是**正向数学证据** + 排除文件名/URL。早期的 /_/ 判据会把
+  // alt="equation_1.png"、"a<b.png" 当成公式，直接写进题干去解题。
+  const MEDIA = /(?:\.(?:png|jpe?g|gif|webp|bmp|svg|ico|avif)\s*$)|^(?:https?:|data:)/i;
+  const MATH = /[=<>≤≥≠≈±]|[+\-*\/^]\s*[\w(]|[√∫∑π]|\\[A-Za-z]{2,}/;
+  const isFormula = v => !!v && v.length <= 400 && !MEDIA.test(v) &&
+                        !/^[\w-]+\.\w{2,4}$/.test(v) && MATH.test(v);
   const texOf = el => {
     const attrs = ['data-tex', 'data-latex', 'data-formula', 'alt', 'title', 'aria-label'];
     for (const a of attrs) {
       let v = '';
       try { v = el.getAttribute(a) || ''; } catch (e) { v = ''; }
       v = norm(v);
-      if (v && /[\\^_√∫∑π≤≥]|[A-Za-z]\s*[=<>]|\d\s*\/\s*\d/.test(v) && v.length <= 400) return v;
+      if (isFormula(v)) return v;
     }
     let host = null;
     try { host = el.closest('.katex, .MathJax, mjx-container, math, [data-tex]'); } catch (e) {}
@@ -328,20 +334,30 @@ def prepare_images(page: Any, problems: Sequence[dict[str, Any]],
     """把题目里的图片先落地到本地，并把 DOM 里已有的 LaTeX 直接填进 block。
 
     返回 ``{"problems": 需要视觉读取的题目数, "images": 需要读的图片数,
-    "dom_tex": 直接由 DOM 解决的数量, "failures": [...]}``。
+    "dom_tex": 直接由 DOM 解决的数量, "alt_rejected": 被判成文件名的 alt 数,
+    "alt_samples": 前 3 个被拒的原值, "failures": [...]}``。
     """
     base = Path(dest)
     base.mkdir(parents=True, exist_ok=True)
-    stats = {"images": 0, "dom_tex": 0, "failures": []}
+    stats = {"images": 0, "dom_tex": 0, "alt_rejected": 0, "alt_samples": [],
+             "failures": []}
+    # 延迟导入：actions 依赖 quizkit，但不依赖本模块；放在函数里避免任何循环导入。
+    from .actions import _formula_from_dom
 
     for problem in problems:
         for img in _problem_images(problem):
             alt = str(img.get("alt") or "").strip()
             if alt:
-                img["text"] = alt
-                img["source"] = "dom"
-                stats["dom_tex"] += 1
-                continue
+                tex = _formula_from_dom(alt)
+                if tex:
+                    img["text"] = tex
+                    img["source"] = "dom"
+                    stats["dom_tex"] += 1
+                    continue
+                # 像文件名/URL/描述文字：不能当公式写进题干，留给视觉识别并记数。
+                stats["alt_rejected"] += 1
+                if len(stats["alt_samples"]) < 3:
+                    stats["alt_samples"].append(alt[:80])
             if not _needs_reading(img):
                 continue
             src = str(img.get("src") or "")

@@ -613,3 +613,37 @@ def test_prompt_has_one_step_guidance() -> None:
     for kw in ("app_status", "wait_title", "find_app", "wmic"):
         assert kw in SYSTEM_PROMPT, f"提示词里缺少 {kw} 的指引"
     assert "递归扫盘" in SYSTEM_PROMPT
+
+
+# --------------------------------------------------------------------------
+# 工具 schema 按阶段裁剪
+#
+# 全量 71 个动作的 schema ≈ 29k 字符。答题类任务只需要一个领域，
+# 但"看 / 求助 / 收尾"这几个动作在任何子集里都必须在。
+# --------------------------------------------------------------------------
+
+
+def test_auto_profile_trims_tools_for_quiz_goals(ctx) -> None:
+    from autopilot.actions import build_registry
+    from autopilot.agent import CORE_TOOL_NAMES, _tool_names
+
+    registry = build_registry(ctx)
+    full = registry.openai_tools()
+    names = _tool_names(registry, "auto", "帮我在网页上做作业并提交")
+    assert names is not None, "答题类目标必须走子集"
+    assert len(names) < len(registry.all())
+    assert CORE_TOOL_NAMES <= names, "看、求助、收尾的动作一个都不能少"
+
+    tools = registry.openai_tools(only=names)
+    sent = {tool["function"]["name"] for tool in tools}
+    assert len(tools) < len(full), f"子集应少于全量，实际 {len(tools)} vs {len(full)}"
+    assert CORE_TOOL_NAMES <= sent
+
+
+def test_non_quiz_goal_keeps_full_toolset(ctx) -> None:
+    from autopilot.actions import build_registry
+    from autopilot.agent import _tool_names
+
+    registry = build_registry(ctx)
+    assert _tool_names(registry, "auto", "把桌面壁纸换成黑色") is None
+    assert _tool_names(registry, "all", "任何目标") is None
