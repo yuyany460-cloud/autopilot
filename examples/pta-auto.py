@@ -78,9 +78,13 @@ FILL_JS = r"""
     return t.replace(/\s+/g, ' ');
   };
 
-  const radios = Array.from(document.querySelectorAll('input[type=radio]'));
-  const groups = {};
-  radios.forEach(r => { (groups[r.name] = groups[r.name] || []).push(r); });
+  // radio = 单选（同名一组只能选一个）；checkbox = 多选（同名一组可以选多个）
+  const groups = {}, multi = {};
+  Array.from(document.querySelectorAll('input[type=radio], input[type=checkbox]'))
+    .forEach(r => {
+      (groups[r.name] = groups[r.name] || []).push(r);
+      if (r.type === 'checkbox') multi[r.name] = true;
+    });
   // 同时支持按 题目ID 和 题号(2-1) 两种指定方式
   const byLabel = {};
   for (const name of Object.keys(groups)) {
@@ -91,16 +95,54 @@ FILL_JS = r"""
     if (m) byLabel[m[1]] = name;
   }
 
+  // 选项文字可以是完整文本（单选常见），也可以只是选项字母（多选常见：A / "A、C" / ["A","C"]）
+  const hitBy = (rs, word) => {
+    const w = String(word || '').trim();
+    if (!w) return null;
+    const esc = w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const prefix = new RegExp('^' + esc + '\\s*[\\.、,，:：)）]');
+    return rs.find(r => prefix.test(optionText(r)))
+        || rs.find(r => optionText(r).includes(w)) || null;
+  };
+  const wantedWords = item => {
+    const raw = item.texts !== undefined ? item.texts : item.text;
+    if (Array.isArray(raw)) return raw.map(s => String(s).trim()).filter(Boolean);
+    return String(raw || '').split(/[,，、;；\/|\s]+/).map(s => s.trim()).filter(Boolean);
+  };
+
   const done = [], missed = [];
   for (const item of items) {
     const key = groups[item.label] ? item.label : byLabel[item.label];
     if (!key || !groups[key]) { missed.push({label: item.label, why: '找不到该题'}); continue; }
     const rs = groups[key];
+
+    if (multi[key]) {
+      // 多选：按"应当选中的集合"幂等设置——只补点没选的，只清掉不该选的
+      const want = [];
+      const add = r => { if (r && !want.includes(r)) want.push(r); };
+      const idxs = Array.isArray(item.indexes) ? item.indexes
+                 : (typeof item.index === 'number' ? [item.index] : []);
+      idxs.forEach(i => add(rs[i]));
+      wantedWords(item).forEach(word => {
+        const hit = hitBy(rs, word);
+        if (hit) { add(hit); return; }
+        if (/^[A-Za-z]{2,}$/.test(word)) word.split('').forEach(ch => add(hitBy(rs, ch)));
+      });
+      if (!want.length) { missed.push({label: item.label, why: '找不到对应选项（多选）'}); continue; }
+      if (!dry) {
+        rs.forEach(r => {
+          if ((want.includes(r)) === !!r.checked) return;   // 状态已经对了就别点，点一下反而会取消
+          r.click();
+          r.dispatchEvent(new Event('change', {bubbles: true}));
+        });
+      }
+      done.push({label: item.label, picked: want.map(optionText).join(' | '), dry, multi: true});
+      continue;
+    }
+
     let target = null;
     if (typeof item.index === 'number') target = rs[item.index] || null;
-    if (!target && item.text) {
-      target = rs.find(r => optionText(r).includes(item.text)) || null;
-    }
+    if (!target && item.text) target = hitBy(rs, item.text);
     if (!target) { missed.push({label: item.label, why: '找不到对应选项'}); continue; }
     if (!dry) {
       target.click();
@@ -286,7 +328,8 @@ def nav_items(page) -> list[dict]:
 def is_program_page(page) -> bool:
     """单选页有 radio；编程题页没有 radio 但有可写的 CodeMirror。"""
     return page.evaluate(
-        "() => document.querySelectorAll('input[type=radio]').length === 0"
+        "() => document.querySelectorAll('input[type=radio], input[type=checkbox]')"
+        ".length === 0"
         " && !!%s" % CODE_EDITOR_FIND)
 
 
@@ -443,8 +486,9 @@ _PROBE_JS = """() => ({
 def _probe_fields(page) -> str:
     """数一下页面上各种题型的控件——用来判断 FILL_JS 只认 radio 够不够。
 
-    2026-12-09：PTA 的 dump 里只出现过 radio + 程序填空，没有 checkbox 的证据，
-    所以先探测、不预先加多选支持（少写两百行没用上的代码）。
+    2026-12-09：先只认 radio（PTA 的 dump 里没出现过 checkbox），
+    所以这里只做探测、打印分布；多选题的填充已在 2026-12-09 晚补上
+    （``FILL_JS`` 按 name 分组，checkbox 组按 ``indexes`` / ``texts`` 幂等勾选）。
     """
     try:
         got = page.evaluate(_PROBE_JS) or {}
@@ -493,8 +537,8 @@ def cmd_dump(page, args) -> int:
     probe = _probe_fields(page)
     print(f"\n  题型探测：{probe}")
     if "checkbox" in probe and "checkbox=0" not in probe:
-        print("  ⚠ 这页有 checkbox 多选题：FILL_JS 只认 radio，这类题会被记成"
-              "「找不到该题」——要补多选支持再跑 --fill。")
+        print("  · 这页有 checkbox 多选题：answers.json 里用 texts（如 [\"A\",\"C\"]）"
+              "或 indexes 指定，--fill 会按集合幂等勾选。")
     print("\n题目概览：")
     for p in data["problems"]:
         n = len(p.get("options") or [])
@@ -1492,7 +1536,8 @@ def cmd_fill(page, args) -> int:
             conflicts.append((answer.get("label"), index, checked))
             if trust == "check":
                 index = checked
-        if index is None and not answer.get("text"):
+        if (index is None and not answer.get("text")
+                and not answer.get("texts") and not answer.get("indexes")):
             undefined.append(answer.get("label"))
             continue
         choices.append({**answer, "index": index})
