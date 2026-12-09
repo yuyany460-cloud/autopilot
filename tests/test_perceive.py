@@ -278,3 +278,41 @@ def test_adaptive_can_be_turned_off(monkeypatch) -> None:
     ran.clear()
     perceive.observe(include_uia=True, include_ocr=True, adaptive_ocr=False)
     assert ran, "关闭自适应后必须照跑 OCR"
+
+
+# --------------------------------------------------------------------------
+# 前台窗口不能是"自己"：否则首步快照看到的是启动 Agent 的终端
+# --------------------------------------------------------------------------
+
+
+def _window(hwnd: int, title: str, process: str) -> "object":
+    from autopilot import windows
+
+    return windows.WindowInfo(hwnd=hwnd, title=title, class_name="TestClass",
+                              pid=hwnd, rect=Rect(0, 0, 800, 600),
+                              process=process)
+
+
+def test_foreground_skips_own_console(monkeypatch) -> None:
+    from autopilot import windows
+
+    own = _window(11, "autopilot run --goal ...", "cmd.exe")
+    other = _window(22, "考试 - Edge", "msedge.exe")
+    monkeypatch.setattr(windows.winapi, "get_foreground_window", lambda: own.hwnd)
+    monkeypatch.setattr(windows, "own_console_windows", lambda: {own.hwnd})
+    monkeypatch.setattr(windows, "list_windows", lambda *a, **k: [own, other])
+
+    foreground = windows.get_foreground()
+    assert foreground is not None and foreground.hwnd == other.hwnd, \
+        "前台窗口是自己终端时必须换个可见窗口"
+
+
+def test_foreground_is_none_when_only_own_console(monkeypatch) -> None:
+    from autopilot import windows
+
+    own = _window(11, "autopilot", "cmd.exe")
+    monkeypatch.setattr(windows.winapi, "get_foreground_window", lambda: own.hwnd)
+    monkeypatch.setattr(windows, "own_console_windows", lambda: {own.hwnd})
+    monkeypatch.setattr(windows, "list_windows", lambda *a, **k: [own])
+
+    assert windows.get_foreground() is None

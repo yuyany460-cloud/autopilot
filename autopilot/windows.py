@@ -299,8 +299,19 @@ def list_windows(include_hidden: bool = False, with_process: bool = True,
 
 
 def get_foreground() -> WindowInfo | None:
+    """当前前台窗口；如果它是启动本程序的那个终端，就换成另一个可见窗口。
+
+    初始快照的"前台窗口 / UIA / OCR 区域"都取自这里。不排除自身终端时，
+    用户从命令行启动 Agent，第一步看到的永远是自己的终端和整条任务原文。
+    """
     hwnd = winapi.get_foreground_window()
     if not hwnd:
+        return None
+    if hwnd in own_console_windows():
+        for win in list_windows():
+            if win.hwnd == hwnd or not win.visible or win.minimized:
+                continue
+            return win
         return None
     pid = winapi.get_window_pid(hwnd)
     return WindowInfo(

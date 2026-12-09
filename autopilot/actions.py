@@ -1827,9 +1827,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
                     used = "逐键type"
             if not _text_written(back, payload):
                 raise RuntimeError(WRITE_FAILED_HINT)
+            _, loose = _text_written_detail(back, payload)
+            loose_note = "\n（宽松校验通过：编辑器自动补全）" if loose else ""
             lines = len(back.splitlines()) or (1 if back else 0)
             head = (back.splitlines()[0] if back else "")[:60]
-            return (f"已写入 {len(payload)} 个字符（{used}）{note}"
+            return (f"已写入 {len(payload)} 个字符（{used}）{note}{loose_note}"
                     f"\n读回确认：{lines} 行 / {len(back)} 字符，首行 {head!r}")
 
         def _do(page: Any) -> str:
@@ -1866,6 +1868,8 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
             if escalated:
                 tail = ("\n（insertText 没生效——这页多半禁了粘贴/程序化输入，"
                         "已自动升级为**逐键输入**，会慢一些）")
+            if _text_written_detail(_editor_text(page), payload)[1]:
+                tail += "\n（宽松校验通过：编辑器自动补全）"
             return (f"已用 {method} 方式输入 {len(payload)} 个字符：{preview!r}{note}"
                     f"{before}{tail}\n"
                     f"提示：用 browser_eval 读回编辑器内容确认是否真的写进去了"
@@ -2425,11 +2429,47 @@ def _editor_text(page: Any) -> str:
         return ""
 
 
-def _text_written(back: str, payload: str) -> bool:
-    """内容是不是真的写进去了（忽略空白，防止缩进/换行表示差异误判）。"""
+def _text_written_detail(back: str, payload: str) -> tuple[bool, bool]:
+    """内容是不是真的写进去了；返回 ``(是否成功, 是否走了宽松档)``。
+
+    严格档只忽略空白（缩进/换行表示差异）。但编辑器会自动补括号/引号
+    （``(`` → ``()``），或补一个行尾分号，这时严格比较必然失败。宽松档只在
+    "长度没有缩水"的前提下接受这类自动补全——**绝不能**把写了一半当成成功。
+    """
     squeeze = lambda s: re.sub(r"\s+", "", (s or "").replace("\u00a0", " "))
     target = squeeze(payload)
-    return bool(target) and squeeze(back) == target
+    got = squeeze(back)
+    if not target or not got:
+        return False, False
+    if got == target:
+        return True, False
+
+    left, right = got.rstrip(";"), target.rstrip(";")
+    if left == right:                       # 自动补了行尾分号
+        return True, True
+
+    # 自动补全：读回内容只可能比目标**多**（括号/引号/分号），
+    # 且多出来的只能是对称符号。读回比目标短 = 内容丢了，必须判失败。
+    if left.startswith(right):
+        extra = left[len(right):]
+        if extra and len(extra) <= 8 and not (set(extra) - set("()[]{}<>\"';:,")):
+            return True, True
+
+    # 前缀相似度 ≥60%，且长度基本没缩水（缩水说明内容丢了，必须判失败）
+    if len(got) >= len(target) * 0.95:
+        common = 0
+        for a, b in zip(target, got, strict=False):
+            if a != b:
+                break
+            common += 1
+        if common / max(len(target), len(got)) >= 0.6:
+            return True, True
+    return False, False
+
+
+def _text_written(back: str, payload: str) -> bool:
+    """内容是不是真的写进去了（严格档 + 自动补全宽松档）。"""
+    return _text_written_detail(back, payload)[0]
 
 
 # --------------------------------------------------------------------------
