@@ -73,7 +73,9 @@ TOOL_PROFILES: dict[str, set[str] | None] = {
 
 # 任何子集都必须保留的动作：少了它们，模型会退化成瞎点或无法求助/收尾。
 CORE_TOOL_NAMES = {"ask_human", "browser_eval", "browser_get_text",
-                   "read_screen", "browser_screenshot", "finish"}
+                   "read_screen", "browser_screenshot", "finish",
+                   # 窗口被抢焦点时没有它就全是废动作，任何子集都得带着
+                   "activate_window"}
 
 # 目标里出现这些词，说明是"网页答题"一类任务，走 quiz 子集
 QUIZ_GOAL_HINTS = ("网页", "作业", "考试", "题", "提交",
