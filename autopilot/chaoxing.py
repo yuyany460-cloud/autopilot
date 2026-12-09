@@ -103,11 +103,6 @@ def _question_number(item: dict[str, Any]) -> str:
     return match.group(1) if match else ""
 
 
-def has_content(item: dict[str, Any]) -> bool:
-    """这题有没有可读的东西（题干图或选项图）。"""
-    return bool(item.get("stemImgs") or any(o.get("imgs") for o in item.get("opts") or []))
-
-
 def as_blocks(item: dict[str, Any]) -> list[tuple[str, str]]:
     """把一题拆成 ``[(标签, 图片URL), ...]``：题干 + 选项A/B/C/D。"""
     blocks: list[tuple[str, str]] = []

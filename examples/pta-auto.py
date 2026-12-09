@@ -618,18 +618,6 @@ PROGRAM_SOLVE_SYSTEM = """你是 C 语言程序设计助教。用户会给你若
 样例输入/输出是**权威**：它们比题面的文字描述更能决定程序的真实行为。"""
 
 
-def build_program_prompt(data: dict) -> str:
-    lines = [f"共 {data['count']} 道编程题。", ""]
-    for p in data["problems"]:
-        lines.append(f"【{p.get('label')}】{p.get('name', '')}")
-        lines.append(p.get("text", "")[:1600])
-        for i, s in enumerate(p.get("samples") or [], 1):
-            lines.append(f"样例{i} 输入：{s['in']}")
-            lines.append(f"样例{i} 输出：{s['out']}")
-        lines.append("")
-    return "\n".join(lines)
-
-
 WRITE_API_JS = r"""
 (code) => {
   const isRO = e => ((e.parentElement && e.parentElement.className) || '').includes('readOnly');

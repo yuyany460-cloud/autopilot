@@ -121,7 +121,9 @@ def test_browser_read_image_falls_back_to_ocr(ctx, monkeypatch) -> None:
 
     from autopilot import actions
 
-    src = inspect.getsource(actions.build_registry)
+    # 这条逻辑现在住在 _register_浏览器 里（build_registry 拆分成 9 个分组函数），
+    # 所以扫整个模块源码，而不是只看 build_registry。
+    src = inspect.getsource(actions)
     assert "已退回 OCR" in src
     assert "psbridge.bridge().ocr" in src
 

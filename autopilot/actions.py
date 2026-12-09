@@ -298,12 +298,67 @@ def _uptime() -> str:
 # --------------------------------------------------------------------------
 
 
-def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多，集中注册更直观
-    reg = Registry()
+def _vision_window(region: str) -> "windows.WindowInfo | None":
+    """挑"该看哪个窗口"。
 
-    # ======================================================================
-    # 感知
-    # ======================================================================
+    以前直接用 ``windows.get_foreground()``，但自动化是**后台**跑的：浏览器窗口
+    被最小化/挪到屏幕外、前台常常是 DSH 或命令行窗口，于是"看屏幕"看到的是我们
+    自己的界面，模型只能瞎编。这里改成优先挑浏览器窗口（Edge），没有才退回前台。
+    """
+    if region != "window":
+        return None
+    cands = [
+        w for w in windows.list_windows()
+        if (w.process or "").lower().startswith("msedge")
+        and w.rect.width > 200 and w.rect.height > 150
+    ]
+    if cands:
+        cands.sort(key=lambda w: w.rect.width * w.rect.height, reverse=True)
+        return cands[0]
+    return windows.get_foreground()
+
+
+def _unreadable(win: "windows.WindowInfo | None") -> str:
+    """窗口在屏幕外/最小化时，GDI 截图是黑的，提前说清楚。"""
+    if not win:
+        return "没找到可截图的窗口"
+    if getattr(win, "minimized", False):
+        return f"「{win.title or win.process}」现在是最小化的"
+    if (win.rect.right <= 0 or win.rect.bottom <= 0
+            or win.rect.left < -1000 or win.rect.top < -1000):
+        return f"「{win.title or win.process}」在屏幕外（窗口被挪走了）"
+    return ""
+
+
+def _do_click(ctx: "ActionContext", element: Any, x: Any, y: Any, button: str, clicks: int,
+              ensure_front: bool = True) -> str:
+    px, py = _resolve_point(ctx, element, x, y)
+    if ensure_front:
+        windows.ensure_clickable(px, py)
+        px, py = _resolve_point(ctx, element, x, y)
+    ctx.killswitch.raise_if_triggered()
+    winapi.click(px, py, button=button, clicks=int(clicks))
+    target = f"元素 {element}" if element else f"坐标 ({px},{py})"
+    return f"已在 {target} 执行 {clicks} 次 {button} 点击（落点 {px},{py}）"
+
+
+def build_registry(ctx: "ActionContext") -> "Registry":
+    """注册全部动作；具体注册按 category 拆在 _register_* 里。"""
+    reg = Registry()
+    _register_感知(reg, ctx)
+    _register_鼠标(reg, ctx)
+    _register_键盘(reg, ctx)
+    _register_窗口(reg, ctx)
+    _register_文件(reg, ctx)
+    _register_系统(reg, ctx)
+    _register_剪贴板(reg, ctx)
+    _register_浏览器(reg, ctx)
+    _register_控制(reg, ctx)
+    return reg
+
+
+def _register_感知(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「感知」类动作（13 个）。"""
     @reg.action(
         "observe",
         "观察当前电脑状态：前台窗口、所有打开的窗口、可交互元素列表（带 E 编号）、"
@@ -377,36 +432,6 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         agree = "不一致" not in verdict
         head = "✅ 复核一致" if agree else "⚠️ **复核结果不一致，以复核为准**"
         return f"{head}\n复核结论：{verdict}（{res.elapsed_ms:.0f}ms）\n\n{body}"
-
-    def _vision_window(region: str) -> "windows.WindowInfo | None":
-        """挑"该看哪个窗口"。
-
-        以前直接用 ``windows.get_foreground()``，但自动化是**后台**跑的：浏览器窗口
-        被最小化/挪到屏幕外、前台常常是 DSH 或命令行窗口，于是"看屏幕"看到的是我们
-        自己的界面，模型只能瞎编。这里改成优先挑浏览器窗口（Edge），没有才退回前台。
-        """
-        if region != "window":
-            return None
-        cands = [
-            w for w in windows.list_windows()
-            if (w.process or "").lower().startswith("msedge")
-            and w.rect.width > 200 and w.rect.height > 150
-        ]
-        if cands:
-            cands.sort(key=lambda w: w.rect.width * w.rect.height, reverse=True)
-            return cands[0]
-        return windows.get_foreground()
-
-    def _unreadable(win: "windows.WindowInfo | None") -> str:
-        """窗口在屏幕外/最小化时，GDI 截图是黑的，提前说清楚。"""
-        if not win:
-            return "没找到可截图的窗口"
-        if getattr(win, "minimized", False):
-            return f"「{win.title or win.process}」现在是最小化的"
-        if (win.rect.right <= 0 or win.rect.bottom <= 0
-                or win.rect.left < -1000 or win.rect.top < -1000):
-            return f"「{win.title or win.process}」在屏幕外（窗口被挪走了）"
-        return ""
 
     @reg.action(
         "read_screen",
@@ -624,17 +649,28 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 鼠标
     # ======================================================================
-    def _do_click(element: Any, x: Any, y: Any, button: str, clicks: int,
-                  ensure_front: bool = True) -> str:
-        px, py = _resolve_point(ctx, element, x, y)
-        if ensure_front:
-            windows.ensure_clickable(px, py)
-            px, py = _resolve_point(ctx, element, x, y)
-        ctx.killswitch.raise_if_triggered()
-        winapi.click(px, py, button=button, clicks=int(clicks))
-        target = f"元素 {element}" if element else f"坐标 ({px},{py})"
-        return f"已在 {target} 执行 {clicks} 次 {button} 点击（落点 {px},{py}）"
 
+    @reg.action(
+        "read_image",
+        "用视觉模型读一张**本地图片**里的文字 / 代码 / 公式（截图、下载的题目图等）。"
+        "代码和数学公式的准确率远高于 OCR。",
+        [P("path", "string", "图片路径（png/jpg/gif/webp）", required=True),
+         P("prompt", "string", "额外要求，比如\"只输出公式\"、\"转成可运行的 Python\"",
+           default="")],
+        danger=Danger.SAFE, category="感知", mutates=False)
+    def _read_image(path: str = "", prompt: str = "") -> str:
+        target = _path(ctx, path)
+        if not target.is_file():
+            raise ValueError(f"图片不存在：{target}")
+        res = vision.read_image(target, prompt=prompt, workspace=ctx.workspace)
+        size_kb = target.stat().st_size / 1024
+        return (f"{target.name}（{size_kb:.0f} KB，视觉模型耗时 {res['ms']:.0f}ms）\n"
+                f"{res['text']}")
+
+
+
+def _register_鼠标(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「鼠标」类动作（6 个）。"""
     @reg.action(
         "click",
         "单击鼠标。强烈建议用 element 指定目标（如 E7），比猜坐标可靠得多。",
@@ -646,7 +682,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         danger=Danger.LOW, category="鼠标", aliases=["click_element", "tap"])
     def _click(element: str = "", x: Any = None, y: Any = None,
                button: str = "left", clicks: int = 1) -> str:
-        return _do_click(element, x, y, button, clicks)
+        return _do_click(ctx, element, x, y, button, clicks)
 
     @reg.action(
         "double_click",
@@ -656,7 +692,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
          P("y", "integer", "屏幕 y")],
         danger=Danger.LOW, category="鼠标")
     def _double_click(element: str = "", x: Any = None, y: Any = None) -> str:
-        return _do_click(element, x, y, "left", 2)
+        return _do_click(ctx, element, x, y, "left", 2)
 
     @reg.action(
         "right_click",
@@ -666,7 +702,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
          P("y", "integer", "屏幕 y")],
         danger=Danger.LOW, category="鼠标")
     def _right_click(element: str = "", x: Any = None, y: Any = None) -> str:
-        return _do_click(element, x, y, "right", 1)
+        return _do_click(ctx, element, x, y, "right", 1)
 
     @reg.action(
         "move_mouse",
@@ -708,6 +744,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 键盘
     # ======================================================================
+
+
+
+def _register_键盘(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「键盘」类动作（5 个）。"""
     @reg.action(
         "type_text",
         "输入文本（支持中文）。可选先点击某个元素聚焦，可选先清空原有内容。",
@@ -720,7 +761,7 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     def _type_text(text: str, element: str = "", clear_first: bool = False,
                    submit: bool = False, method: str = "auto") -> str:
         if element:
-            _do_click(element, None, None, "left", 1)
+            _do_click(ctx, element, None, None, "left", 1)
             time.sleep(0.15)
         if clear_first:
             winapi.hotkey("ctrl", "a")
@@ -782,6 +823,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 窗口
     # ======================================================================
+
+
+
+def _register_窗口(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「窗口」类动作（7 个）。"""
     @reg.action(
         "activate_window",
         "把某个窗口切到前台并聚焦（可先最小化还原）。",
@@ -975,6 +1021,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 文件
     # ======================================================================
+
+
+
+def _register_文件(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「文件」类动作（9 个）。"""
     @reg.action(
         "read_file", "读取文本文件内容。",
         [P("path", "string", "文件路径", required=True),
@@ -1138,6 +1189,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 系统
     # ======================================================================
+
+
+
+def _register_系统(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「系统」类动作（9 个）。"""
     @reg.action(
         "run_command",
         "执行命令行命令并返回输出。破坏性命令会被安全策略拦截。"
@@ -1387,6 +1443,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 剪贴板
     # ======================================================================
+
+
+
+def _register_剪贴板(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「剪贴板」类动作（2 个）。"""
     @reg.action("get_clipboard", "读取剪贴板文本。", [],
                 danger=Danger.SAFE, category="剪贴板", mutates=False)
     def _get_clipboard() -> str:
@@ -1411,6 +1472,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     #                  Playwright 通过 CDP 连上去 —— 没装扩展时，需要登录的网站用它。
     #   ③ browser_open  全新临时 profile，干净但没有登录态，适合公开页面。
     # ======================================================================
+
+
+
+def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「浏览器」类动作（17 个）。"""
     @reg.action(
         "browser_debug",
         "【网页任务首选】建立浏览器连接。如果浏览器里装了 AutoPilot Bridge 扩展，"
@@ -2034,7 +2100,6 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
             head += f"，页面上可见的题头文字：{stem}"
         return head + "\n\n" + (got["text"] or "（视觉模型没返回内容）")
 
-
     @reg.action(
         "browser_read_element",
         "截图网页上某个元素并识别里面的文字。**专治 DOM 文字被自定义字体混淆的站点**："
@@ -2207,24 +2272,6 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         return head + f"\nOCR 结果：\n{text[: int(max_chars)]}"
 
     @reg.action(
-        "read_image",
-        "用视觉模型读一张**本地图片**里的文字 / 代码 / 公式（截图、下载的题目图等）。"
-        "代码和数学公式的准确率远高于 OCR。",
-        [P("path", "string", "图片路径（png/jpg/gif/webp）", required=True),
-         P("prompt", "string", "额外要求，比如\"只输出公式\"、\"转成可运行的 Python\"",
-           default="")],
-        danger=Danger.SAFE, category="感知", mutates=False)
-    def _read_image(path: str = "", prompt: str = "") -> str:
-        target = _path(ctx, path)
-        if not target.is_file():
-            raise ValueError(f"图片不存在：{target}")
-        res = vision.read_image(target, prompt=prompt, workspace=ctx.workspace)
-        size_kb = target.stat().st_size / 1024
-        return (f"{target.name}（{size_kb:.0f} KB，视觉模型耗时 {res['ms']:.0f}ms）\n"
-                f"{res['text']}")
-
-
-    @reg.action(
         "browser_tabs",
         "查看 / 切换浏览器里已经打开的标签页。装上 AutoPilot Bridge 扩展后，"
         "可以用它接管你**手动打开**的那些页面：先 list 看有哪些，再 switch 切过去操作。",
@@ -2350,6 +2397,11 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
     # ======================================================================
     # 控制
     # ======================================================================
+
+
+
+def _register_控制(reg: "Registry", ctx: "ActionContext") -> None:
+    """注册「控制」类动作（3 个）。"""
     @reg.action(
         "finish",
         "任务完成时调用。给出最终结论，然后停止。",
@@ -2377,6 +2429,8 @@ def build_registry(ctx: ActionContext) -> Registry:  # noqa: C901 - 动作很多
         return "已记录"
 
     return reg
+
+
 
 
 # --------------------------------------------------------------------------
