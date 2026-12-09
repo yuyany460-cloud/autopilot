@@ -169,10 +169,13 @@ EXTRACT_JS = r"""
   const problems = [];
   const seen = new Set();
 
-  // ---- 选择题：按 radio 的 name 分组 ----
-  const radios = Array.from(document.querySelectorAll('input[type=radio]'));
-  const groups = {};
-  radios.forEach(r => { (groups[r.name] = groups[r.name] || []).push(r); });
+  // ---- 选择题：按 radio / checkbox 的 name 分组（checkbox 组就是多选题）----
+  const choiceInputs = Array.from(document.querySelectorAll('input[type=radio], input[type=checkbox]'));
+  const groups = {}, multiGroups = new Set();
+  choiceInputs.forEach(r => {
+    (groups[r.name] = groups[r.name] || []).push(r);
+    if (r.type === 'checkbox') multiGroups.add(r.name);
+  });
   for (const name of Object.keys(groups)) {
     const rs = groups[name];
     let box = rs[0];
@@ -189,7 +192,7 @@ EXTRACT_JS = r"""
     problems.push({
       label: (full.match(/^(\d+-\d+)/) || [, ''])[1],
       id: name,
-      kind: 'choice',
+      kind: multiGroups.has(name) ? 'multi' : 'choice',
       blocks: blocks,
       text: blocksText(blocks),
       options: rs.map((r, i) => ({index: i, text: optionOf(r), imgs: imgListOf(r.closest('label') || r.parentElement || r)})),

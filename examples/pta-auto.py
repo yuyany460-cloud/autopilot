@@ -518,7 +518,8 @@ def cmd_dump(page, args) -> int:
             "answers": [
                 {"label": p["label"],
                  "type": p["kind"],
-                 **({"index": None} if p["kind"] == "choice" else {"code": ""})}
+                 **({"index": None} if p["kind"] == "choice"
+                    else ({"texts": []} if p["kind"] == "multi" else {"code": ""}))}
                 for p in data["problems"]
             ],
         }
@@ -1097,10 +1098,15 @@ def _problem_text(problem: dict, budget: int = 2000) -> str:
 
 def build_solve_prompt(data: dict, budget: int = 2000) -> str:
     problems = [p for p in data["problems"]
-                if p.get("kind") == "choice" and p.get("options")]
-    lines = [f"共 {len(problems)} 道单选题，请逐题作答。", ""]
+                if p.get("kind") in ("choice", "multi") and p.get("options")]
+    multi = sum(1 for p in problems if p.get("kind") == "multi")
+    head = f"共 {len(problems)} 道选择题"
+    if multi:
+        head += f"（其中 {multi} 道为多选题：有多个正确选项，用 letters 数组列出全部，不要只给一个）"
+    lines = [head + "，请逐题作答。", ""]
     for p in problems:
-        lines.append(f"【{p['label']}】")
+        tag = "（多选）" if p.get("kind") == "multi" else ""
+        lines.append(f"【{p['label']}】{tag}")
         lines.append(_problem_text(p, budget))
         lines.append("")
     return "\n".join(lines)
@@ -1151,6 +1157,47 @@ def _pick_index(item: dict, count: int) -> tuple[int | None, str]:
     return by_letter, ""
 
 
+def _pick_multi(item: dict, options: list[dict]) -> tuple[list[int], str]:
+    """多选题：把 letters / indexes / texts / text 解析成下标列表（去重、升序）。
+
+    模型对多选的写法比单选还乱：``["A","C"]`` / ``"A、C"`` / ``"AC"`` /
+    ``[0, 2]`` / 直接抄选项文字。这里统一兜住；解析不出来就返回空列表，
+    由调用方告警——绝不猜一个"最像的"然后填错。
+    """
+    count = len(options)
+    words: list[str] = []
+    for key in ("letters", "indexes", "texts", "text"):
+        raw = item.get(key)
+        if raw in (None, ""):
+            continue
+        if isinstance(raw, (list, tuple)):
+            words += [str(x) for x in raw]
+        else:
+            words += re.split(r"[,，、;；/|\s]+", str(raw))
+
+    indexes: list[int] = []
+    notes: list[str] = []
+    for word in [w.strip() for w in words if str(w).strip()]:
+        got, note = quizkit.normalize_index(word, count)
+        if got is None:
+            got, by_text = quizkit.match_option(options, word)
+            note = note or by_text
+        if got is None and re.fullmatch(r"[A-Za-z]{2,}", word):
+            # "AC" 这种连写：拆成单字母再解析一遍
+            for ch in word:
+                hit, _ = quizkit.normalize_index(ch, count)
+                if hit is not None and hit not in indexes:
+                    indexes.append(hit)
+            if not indexes:
+                notes.append(note or f"无法解析 {word!r}")
+            continue
+        if got is None:
+            notes.append(note or f"无法解析 {word!r}")
+        elif got not in indexes:
+            indexes.append(got)
+    return sorted(indexes), "；".join(notes)
+
+
 def normalize_answers(raw_answers: list[dict], problems: list[dict]
                       ) -> tuple[list[dict], list[str]]:
     """把模型返回的答案变成 ``answers.json`` 的结构，并收集需要人看的告警。
@@ -1173,6 +1220,17 @@ def normalize_answers(raw_answers: list[dict], problems: list[dict]
             out.append({"label": label, "type": "program", "code": code})
             continue
         options = problem.get("options") or []
+        if problem.get("kind") == "multi":
+            picked, note = _pick_multi(item, options)
+            if not picked:
+                warnings.append(f"{label}: 多选答案无法解析（{note or '没给出字母'}）")
+            elif note:
+                warnings.append(f"{label}: {note}")
+            out.append({"label": label, "type": "choice",
+                        "texts": [chr(ord("A") + i) for i in picked],
+                        "indexes": picked,
+                        "reason": str(item.get("reason") or "")[:200]})
+            continue
         index, note = _pick_index(item, len(options))
         if index is None and item.get("text"):
             index, note = quizkit.match_option(options, item.get("text"))
@@ -1382,7 +1440,7 @@ def cmd_solve(args) -> int:
     data = read_json(qfile)
 
     choice_todo = [p for p in data["problems"]
-                   if p.get("kind") == "choice" and p.get("options")]
+                   if p.get("kind") in ("choice", "multi") and p.get("options")]
     program_todo = [p for p in data["problems"] if p.get("kind") == "program"]
 
     if not choice_todo and not program_todo:
@@ -1485,7 +1543,8 @@ def cmd_solve(args) -> int:
         if label not in got:
             out.append({"label": label, "type": problem.get("kind", "choice"),
                         **({"code": ""} if problem.get("kind") == "program"
-                           else {"index": None})})
+                           else ({"texts": [], "indexes": []}
+                                 if problem.get("kind") == "multi" else {"index": None}))})
 
     ans_file = Path(args.answers) if args.answers else OUT_DIR / "answers.json"
     if ans_file.is_file() and not args.force:

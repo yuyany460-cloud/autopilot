@@ -253,3 +253,34 @@ def test_prepare_images_rejects_filename_alts(tmp_path) -> None:
     assert stats["dom_tex"] == 1
     assert stats["alt_rejected"] == 2
     assert stats["alt_samples"] == ["equation_1.png", "a<b.png"], "要留下原值方便排查"
+
+MULTI_FIXTURE = """<!doctype html><html><head><meta charset="utf-8"></head><body>
+<div id="2001">
+  <div>3-1 下面哪些是质数？（多选）</div>
+  <label><input type="checkbox" name="q31"> A. 2</label>
+  <label><input type="checkbox" name="q31"> B. 15</label>
+  <label><input type="checkbox" name="q31"> C. 11</label>
+</div>
+<div id="2002">
+  <div>3-2 单个答案</div>
+  <label><input type="radio" name="q32"> A. 对</label>
+  <label><input type="radio" name="q32"> B. 错</label>
+</div>
+</body></html>"""
+
+
+def test_extract_marks_checkbox_group_as_multi(page, tmp_path) -> None:
+    """多选题在 dump 阶段就要标出来，否则 solve 只会给一个下标。"""
+    path = tmp_path / "multi.html"
+    path.write_text(MULTI_FIXTURE, encoding="utf-8")
+    # 同一个 module 里只能有一个 sync_playwright 上下文，所以复用 fixture 的 page：
+    # 先记下原地址，跑完再切回去，后面的用例照旧。
+    origin = page.url
+    try:
+        page.goto(path.as_uri())
+        data = quizread.extract(page)
+    finally:
+        page.goto(origin)
+
+    kinds = {p["label"]: p["kind"] for p in data["problems"]}
+    assert kinds == {"3-1": "multi", "3-2": "choice"}, kinds

@@ -122,3 +122,39 @@ def test_single_choice_still_works(browser, tmp_path) -> None:
     assert not out["missed"], out["missed"]
     assert _state(page)["radio"] == [False, True, False]
     page.close()
+
+
+# ---------------------------------------------------------------------------
+# 答题链路：dump 标 multi → solve 出 texts → fill 按集合勾选
+# ---------------------------------------------------------------------------
+
+MULTI_PROBLEM = {
+    "label": "1-2", "kind": "multi",
+    "options": [{"index": 0, "text": "A. 2"}, {"index": 1, "text": "B. 15"},
+                {"index": 2, "text": "C. 11"}, {"index": 3, "text": "D. 21"}],
+}
+
+
+def test_normalize_answers_multi_letters() -> None:
+    pta = _load_pta()
+    out, warns = pta.normalize_answers(
+        [{"label": "1-2", "letters": ["A", "C"], "reason": "2 和 11 是质数"}],
+        [MULTI_PROBLEM])
+    assert not warns, warns
+    assert out[0]["texts"] == ["A", "C"], out[0]
+    assert out[0]["indexes"] == [0, 2], out[0]
+    assert out[0]["type"] == "choice"
+
+
+def test_normalize_answers_multi_concatenated_and_order() -> None:
+    pta = _load_pta()
+    out, warns = pta.normalize_answers([{"label": "1-2", "text": "CA"}], [MULTI_PROBLEM])
+    assert not warns, warns
+    assert out[0]["indexes"] == [0, 2], "连写字母要拆开并按选项顺序排好"
+
+
+def test_normalize_answers_multi_bad_letter_warns() -> None:
+    pta = _load_pta()
+    out, warns = pta.normalize_answers([{"label": "1-2", "letters": ["E"]}], [MULTI_PROBLEM])
+    assert out[0]["texts"] == [], "解析不出来就留空，不许猜"
+    assert warns and "多选答案无法解析" in warns[0], warns
