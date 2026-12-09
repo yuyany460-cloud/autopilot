@@ -25,4 +25,4 @@ htmlcov/
 *.bak
 *.bak[0-9]*
 *.zip
-*.7z
+*.7z*.uploads*
