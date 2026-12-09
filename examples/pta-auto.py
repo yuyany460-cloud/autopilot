@@ -1343,7 +1343,11 @@ def review_choice_answers(data: dict, answers: list[dict], model: str = "") -> t
     if not targets:
         return {}, 0
     mine = "\n".join(f"  {a['label']}: [{a['index']}]" for a in targets)
-    prompt = (build_solve_prompt(data, budget=2000)
+    # 复核只针对单选：把多选题从这份题面里摘掉，免得复核模型替多选也编一个下标
+    single = dict(data)
+    single["problems"] = [p for p in data["problems"]
+                          if p.get("kind") == "choice" and p.get("options")]
+    prompt = (build_solve_prompt(single, budget=2000)
               + "\n\n# 待复核答案（第 3 步之前不要看它）\n" + mine)
 
     messages = [{"role": "system", "content": REVIEW_SYSTEM},
