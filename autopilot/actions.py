@@ -242,6 +242,25 @@ class MEMORYSTATUSEX(ctypes.Structure):
     ]
 
 
+_TOP_RETURN_RE = re.compile(r"^\s*return\b", re.M)
+_JS_CALLABLE_RE = re.compile(r"^\s*(?:\(|async\s*\(|function\b|async\s+function\b)")
+
+
+def _wrap_js(script: str) -> str:
+    """把顶层写了 ``return`` 的脚本包一层 IIFE。
+
+    模型很爱写 ``return [...document.querySelectorAll('input')]``：顶层 ``return``
+    在 eval 里是 SyntaxError，一步直接报废，还得再花一步重写（实测 2026-12-09
+    15:14 的 PTA 运行第 31 步）。包一层既合法，又不动本来就写对的脚本。
+    """
+    text = str(script).strip()
+    if not text or _JS_CALLABLE_RE.match(text):
+        return script
+    if _TOP_RETURN_RE.search(text):
+        return "(() => {\n" + str(script) + "\n})()"
+    return script
+
+
 def _memory_info() -> dict[str, Any]:
     try:
         stat = MEMORYSTATUSEX()
@@ -1816,14 +1835,14 @@ def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
         # 第二次声明在同名执行上下文里是 SyntaxError，扩展退化成 IIFE 求值，
         # 于是连续三次返回 None、连着报三次"没有受控浏览器"。
         if _ext(ctx) is not None:
-            out = _ext_call(ctx, "eval", {"script": str(script)})
+            out = _ext_call(ctx, "eval", {"script": _wrap_js(script)})
             if out is None:
                 return ("脚本执行完了，但没有返回值。要拿数据就让它最后一句是表达式"
                         "（比如 JSON.stringify(...)），或者自己包一层"
                         "「(function(){ ...; return 值; })()」——"
                         "另外别重复 const/let 同名变量，同一个页面上下文里会 SyntaxError。")
             return out
-        return _browser_call(ctx, lambda page: page.evaluate(str(script)),
+        return _browser_call(ctx, lambda page: page.evaluate(_wrap_js(script)),
                              "browser_eval", state=False)
 
     @reg.action(

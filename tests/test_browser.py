@@ -574,3 +574,17 @@ def test_prompt_explains_login_choice() -> None:
     assert "需要登录的网站" in SYSTEM_PROMPT
     assert "ask_human" in SYSTEM_PROMPT
     assert "browser_open" in SYSTEM_PROMPT
+
+
+def test_wrap_js_wraps_top_level_return() -> None:
+    """顶层 return 在 eval 里是 SyntaxError：一步报废还要再花一步重写。
+
+    实测 2026-12-09 15:14 的 PTA 运行第 31 步就是这样废掉的。
+    """
+    from autopilot.actions import _wrap_js
+
+    assert _wrap_js("return 1") == "(() => {\nreturn 1\n})()"
+    assert _wrap_js("const a = 1;\nreturn a").startswith("(() => {")
+    assert _wrap_js("(() => 1)()") == "(() => 1)()"
+    assert _wrap_js("function f() { return 2; }") == "function f() { return 2; }"
+    assert _wrap_js("JSON.stringify([1])") == "JSON.stringify([1])"
