@@ -26,7 +26,7 @@ import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import (chaoxing, extbridge, llm, perceive, psbridge, quizkit, screen, vision,
                winapi, windows)
@@ -242,23 +242,49 @@ class MEMORYSTATUSEX(ctypes.Structure):
     ]
 
 
-_TOP_RETURN_RE = re.compile(r"^\s*return\b", re.M)
-_JS_CALLABLE_RE = re.compile(r"^\s*(?:\(|async\s*\(|function\b|async\s+function\b)")
+# V8 对"顶层 return"的报错原文。不随界面语言变，可以当判据。
+_ILLEGAL_RETURN = "Illegal return statement"
 
 
-def _wrap_js(script: str) -> str:
-    """把顶层写了 ``return`` 的脚本包一层 IIFE。
+def _eval_script(call: Callable[[str], Any], script: str) -> Any:
+    """先按原样执行；**只有真的报 ``Illegal return statement``** 才包一层 IIFE 重试。
 
-    模型很爱写 ``return [...document.querySelectorAll('input')]``：顶层 ``return``
-    在 eval 里是 SyntaxError，一步直接报废，还得再花一步重写（实测 2026-12-09
-    15:14 的 PTA 运行第 31 步）。包一层既合法，又不动本来就写对的脚本。
+    以前是"先猜再包"——用 ``^\\s*return\\b`` 多行匹配去找顶层 return。那个正则两边都错：
+
+    * **会漏**：``const a = 1; return a`` 同一行、``if (x) { return 1; }`` 都不以 return
+      开头，照样报错，等于没修；
+    * **会误伤**：``\\s`` 包含换行，所以"行首带缩进的 return"也算命中——箭头函数体里
+      缩进的 ``return``、对象字面量的 ``{ return: 1 }``、模板字符串里换行后的
+      ``return``，全都会被包起来。一包，``const`` 从全局变成 IIFE 局部（后续步骤
+      ReferenceError），completion value 也丢了（返回值变成 undefined）。
+
+    改成"先执行"就不再有任何猜测：合法脚本完全走原路径，作用域、全局声明、返回值
+    一个都不变；原本必报错的脚本现在能跑；包裹也救不回来的，抛**最初那个错误**，
+    绝不用一个新错误盖住它。
+
+    ``call`` 是"发一次脚本并返回结果"的适配器：扩展通道和 Playwright 通道各传一个，
+    保证两条路径行为完全一致。
     """
-    text = str(script).strip()
-    if not text or _JS_CALLABLE_RE.match(text):
-        return script
-    if _TOP_RETURN_RE.search(text):
-        return "(() => {\n" + str(script) + "\n})()"
-    return script
+    text = str(script)
+    try:
+        return call(text)
+    except Exception as exc:
+        if _ILLEGAL_RETURN not in str(exc):
+            raise
+        original = exc
+
+    wrapped = "(() => {\n" + text + "\n})()"
+    try:
+        return call(wrapped)
+    except Exception as second:
+        # 只有"包裹后 new 出 await 相关的错"才值得再试 async 版本；
+        # 其它情况说明包裹也救不回来，直接抛最初的错误。
+        if "await" not in str(second).lower():
+            raise original from None
+        try:
+            return call("(async () => {\n" + text + "\n})()")
+        except Exception:
+            raise original from None
 
 
 def _memory_info() -> dict[str, Any]:
@@ -1835,15 +1861,18 @@ def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
         # 第二次声明在同名执行上下文里是 SyntaxError，扩展退化成 IIFE 求值，
         # 于是连续三次返回 None、连着报三次"没有受控浏览器"。
         if _ext(ctx) is not None:
-            out = _ext_call(ctx, "eval", {"script": _wrap_js(script)})
+            out = _eval_script(
+                lambda s: _ext_call(ctx, "eval", {"script": s}), script)
             if out is None:
                 return ("脚本执行完了，但没有返回值。要拿数据就让它最后一句是表达式"
                         "（比如 JSON.stringify(...)），或者自己包一层"
                         "「(function(){ ...; return 值; })()」——"
                         "另外别重复 const/let 同名变量，同一个页面上下文里会 SyntaxError。")
             return out
-        return _browser_call(ctx, lambda page: page.evaluate(_wrap_js(script)),
-                             "browser_eval", state=False)
+        return _eval_script(
+            lambda s: _browser_call(ctx, lambda page: page.evaluate(s),
+                                    "browser_eval", state=False),
+            script)
 
     @reg.action(
         "browser_type",

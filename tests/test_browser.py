@@ -576,15 +576,97 @@ def test_prompt_explains_login_choice() -> None:
     assert "browser_open" in SYSTEM_PROMPT
 
 
-def test_wrap_js_wraps_top_level_return() -> None:
-    """顶层 return 在 eval 里是 SyntaxError：一步报废还要再花一步重写。
+def test_eval_script_leaves_legal_scripts_completely_alone() -> None:
+    """合法脚本必须原样、且**只执行一次**。
 
-    实测 2026-12-09 15:14 的 PTA 运行第 31 步就是这样废掉的。
+    以前用 ``^\\s*return\\b`` 多行匹配先猜再包：``\\s`` 含换行，所以行首带缩进的
+    ``return`` 也会命中——箭头函数体里的 return、对象字面量的 ``{ return: 1 }``、
+    模板字符串里换行后的 return 全都会被包进 IIFE。一包，``const`` 从全局变成
+    局部，completion value 也没了。
     """
-    from autopilot.actions import _wrap_js
+    from autopilot.actions import _eval_script
 
-    assert _wrap_js("return 1") == "(() => {\nreturn 1\n})()"
-    assert _wrap_js("const a = 1;\nreturn a").startswith("(() => {")
-    assert _wrap_js("(() => 1)()") == "(() => 1)()"
-    assert _wrap_js("function f() { return 2; }") == "function f() { return 2; }"
-    assert _wrap_js("JSON.stringify([1])") == "JSON.stringify([1])"
+    calls: list[str] = []
+
+    def call(script: str) -> str:
+        calls.append(script)
+        return "ok"
+
+    legal = (
+        "const xs = [1, 2];\n"
+        "const f = (a) => {\n"
+        "  return a + 1;\n"
+        "};\n"
+        "const o = {\n"
+        "  return: 1\n"
+        "};\n"
+        "const t = `第一行\n"
+        "return 这行只是文本`;\n"
+        "JSON.stringify([f(1), o.return, t])"
+    )
+    assert _eval_script(call, legal) == "ok"
+    assert calls == [legal], "合法脚本不能被包裹，也不能被执行两次"
+
+
+def test_eval_script_retries_any_kind_of_top_level_return() -> None:
+    """只要真报 Illegal return statement 就重试——同行、块内、裸 return 都要覆盖。"""
+    from autopilot.actions import _eval_script
+
+    for raw in ("return 1", "const a = 1; return a", "if (a) { return 1; }"):
+        calls: list[str] = []
+
+        def call(script: str, _calls=calls) -> str:
+            _calls.append(script)
+            if len(_calls) == 1:
+                raise RuntimeError("SyntaxError: Illegal return statement")
+            return "ok"
+
+        assert _eval_script(call, raw) == "ok", f"{raw!r} 应该被包裹后跑通"
+        assert len(calls) == 2
+        assert calls[1].startswith("(() => {"), "重试时必须是包好的版本"
+
+
+def test_eval_script_does_not_retry_unrelated_syntax_errors() -> None:
+    """不是顶层 return 的语法错误，一次都不许重试（否则等于多烧一次往返）。"""
+    from autopilot.actions import _eval_script
+
+    calls: list[str] = []
+
+    def call(script: str) -> str:
+        calls.append(script)
+        raise RuntimeError("SyntaxError: Unexpected token '}'")
+
+    with pytest.raises(RuntimeError, match="Unexpected token"):
+        _eval_script(call, "const a = ;")
+    assert len(calls) == 1
+
+
+def test_eval_script_falls_back_to_async_for_top_level_await() -> None:
+    """带顶层 await 的顶层 return：普通 IIFE 救不了，再试 async 版本。"""
+    from autopilot.actions import _eval_script
+
+    calls: list[str] = []
+
+    def call(script: str) -> str:
+        calls.append(script)
+        if script.startswith("(async"):
+            return "async-ok"
+        if script.startswith("(() =>"):
+            raise RuntimeError("SyntaxError: await is only valid in async functions")
+        raise RuntimeError("SyntaxError: Illegal return statement")
+
+    assert _eval_script(call, "return await fetch('/x')") == "async-ok"
+    assert len(calls) == 3
+
+
+def test_eval_script_raises_the_original_error_when_wrapping_fails() -> None:
+    """包裹也救不回来时，抛最初的错误——绝不用新错误盖住它。"""
+    from autopilot.actions import _eval_script
+
+    def call(script: str) -> str:
+        raise RuntimeError("SyntaxError: Illegal return statement")
+
+    with pytest.raises(RuntimeError) as info:
+        _eval_script(call, "return 1")
+    assert "Illegal return statement" in str(info.value)
+    assert "(() =>" not in str(info.value), "不能把包裹代码当成错误内容抛出去"
