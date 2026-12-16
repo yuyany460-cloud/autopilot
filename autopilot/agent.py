@@ -38,15 +38,15 @@ BLIND_BLOCK_STEPS = 8
 
 # "空转"的硬上界。空转不是模型坏，是它在等一个它永远等不到的信息：
 # 参数被截断、结果被截断、或者读到的永远是同一份内容。软提示对它无效，
-# 所以这里给两条**本地**的止损线——不额外问模型，一个 token 都不多花：
+# 所以这里给一条**本地**止损线——不额外问模型，一个 token 都不多花：
 #
 #   连续 N 轮"没给出任何可执行动作"（纯说话 / 参数被截断）→ 直接停。
-#   连续 N 轮"只读动作拿回的内容和上一次一模一样"→ 先提醒，再停。
 #
-# 上界存在的意义：最坏情况下空转也只烧 6 步，而不是把 87 步预算全烧在同一个死循环里。
+# 注意：**不按"读到的内容相同"来停**。页面异步加载、提交后等成绩时，
+# 连续读到一样的内容是完全正常的，用这个判据止损会误杀正常任务。
+# 那种情况只累计提示（见 STALL_WARN_STEPS），绝不终止。
 MAX_EMPTY_REPLIES = 4
 STALL_WARN_STEPS = 2
-STALL_STOP_STEPS = 6
 
 # 这些动作是"按坐标/元素点"，在瞎点状态下最该被拦住
 CLICK_ACTIONS = {"click", "double_click", "right_click", "drag", "scroll",
@@ -457,10 +457,8 @@ class Agent:
             moved = screen_now != self._last_screen
             self._last_screen = screen_now
 
-            if not readonly or moved:
-                self._stall = 0
-            elif not result.ok and not result.denied:
-                # 真的报错了（不是被拦下），说明状态确实变了，重新计数
+            if not readonly or moved or result.denied or not result.ok:
+                # 写动作、界面真的变了、被护栏拦下、动作真的报错 —— 都不算"内容重复"
                 self._stall = 0
             else:
                 fingerprint = hashlib.sha1(
@@ -471,16 +469,12 @@ class Agent:
                     self._stall = 0
                 self._last_read_fp[primary.name] = fingerprint
 
-            if self._stall >= STALL_STOP_STEPS:
-                run.summary = (f"连续 {self._stall} 轮用同样的方式读到的内容和之前完全一样，"
-                               f"没有任何新信息，已停止以免继续空转。卡在动作 {primary.name}。")
-                stopped = "无进展止损"
-                yield self._emit("error", message=run.summary)
-                break
             if self._stall >= STALL_WARN_STEPS:
-                last_error = (f"你已经连续 {self._stall} 轮拿到完全相同的内容，"
-                              f"说明这样读不到新信息。立刻换一种做法：换动作、换参数，"
-                              f"或直接 finish 说明卡在哪。")
+                # 只提醒，**不终止**：等待页面加载 / 等提交结果是合理行为，
+                # 用"内容相同"当止损判据会误杀它们。
+                last_error = (f"你已经连续 {self._stall} 轮拿到完全相同的内容。"
+                              f"如果是在等页面加载或提交结果，可以继续等；"
+                              f"如果不是在等，就换个动作、换参数，或直接 finish 说明卡在哪。")
                 yield self._emit("stalled", step=step, count=self._stall)
 
             if cfg.step_pause > 0:

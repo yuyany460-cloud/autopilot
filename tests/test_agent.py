@@ -270,21 +270,23 @@ def test_truncated_arguments_are_never_executed() -> None:
     assert "截断" in nudge, "要明确告诉模型'你是被截断了'，它才会改写短一点"
 
 
-def test_repeated_identical_reads_stop_before_burning_the_budget() -> None:
-    """反复读到完全相同的内容，必须在固定步数内止损。
+def test_repeated_identical_reads_only_warn_and_never_kill_the_task() -> None:
+    """反复读到相同内容**只提醒，不终止**。
 
-    参数每步都换（所以不会触发"同一动作+同一参数"的熔断），但读回来的内容
-    一模一样——这正是日志里"同一张图读 3 次、同一页全文读 2 次"的形态。
+    页面异步加载、提交后等成绩时，连续读到一样的内容完全正常；
+    用"内容相同"当止损判据会把这些任务误杀在等待里。
     """
-    from autopilot.agent import STALL_STOP_STEPS
-
     executor = FakeExecutor([])
-    llm = FakeLLM([_call("peek", {"what": str(i)}) for i in range(20)])
-    agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=40)
+    llm = FakeLLM([_call("peek", {"what": str(i)}) for i in range(8)]
+                  + [_call("finish", {"summary": "等到了"})])
+    ctx = FakeContext(make_snapshot())
+    agent = _make_agent(llm, executor, ctx, max_steps=20)
     run = agent.run()
-    assert "无进展" in run.stopped_reason
-    assert len(executor.calls) <= STALL_STOP_STEPS + 2, \
-        f"空转止损太晚，执行了 {len(executor.calls)} 次"
+
+    assert run.success, "等待场景不能被误杀"
+    stalled = [e for e in ctx.events if e["kind"] == "stalled"]
+    assert stalled, "应该给出提醒"
+    assert stalled[-1]["count"] >= 2
 
 
 def test_only_first_tool_call_is_executed() -> None:
