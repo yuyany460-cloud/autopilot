@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass, field
@@ -21,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from . import prompts
 from .context import ActionContext
-from .executor import ActionResult, Executor
+from .executor import ActionResult, Executor, clip_text
 from .llm import LLMClient, LLMError, LLMResponse
 from .perceive import Snapshot
 
@@ -34,6 +35,18 @@ MAX_IDENTICAL_REPEAT = 3
 # 模型就按坐标瞎点，37 步全部 ok 但零进展。软提示没用，必须硬拦。
 BLIND_WARN_STEPS = 4
 BLIND_BLOCK_STEPS = 8
+
+# "空转"的硬上界。空转不是模型坏，是它在等一个它永远等不到的信息：
+# 参数被截断、结果被截断、或者读到的永远是同一份内容。软提示对它无效，
+# 所以这里给两条**本地**的止损线——不额外问模型，一个 token 都不多花：
+#
+#   连续 N 轮"没给出任何可执行动作"（纯说话 / 参数被截断）→ 直接停。
+#   连续 N 轮"只读动作拿回的内容和上一次一模一样"→ 先提醒，再停。
+#
+# 上界存在的意义：最坏情况下空转也只烧 6 步，而不是把 87 步预算全烧在同一个死循环里。
+MAX_EMPTY_REPLIES = 4
+STALL_WARN_STEPS = 2
+STALL_STOP_STEPS = 6
 
 # 这些动作是"按坐标/元素点"，在瞎点状态下最该被拦住
 CLICK_ACTIONS = {"click", "double_click", "right_click", "drag", "scroll",
@@ -119,6 +132,26 @@ def _history_chars(messages: list[dict[str, Any]]) -> int:
 
 def _flatten(rounds: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     return [msg for group in rounds for msg in group]
+
+
+def _screen_signature(snapshot: Snapshot | None) -> str:
+    """给"界面到底有没有变"算一个指纹，用来判断这一步是不是白做。
+
+    不能直接拿 ``render()`` 来比：它第一行就是时间戳，每秒都不一样，
+    结果会永远判"界面变了"，空转检测永远不触发。这里只取真正会变的
+    语义内容（前台窗口、窗口标题、元素名），时间戳和光标坐标都不算。
+    """
+    if snapshot is None:
+        return ""
+    parts: list[str] = []
+    fg = getattr(snapshot, "foreground", None)
+    if fg is not None:
+        parts.append(f"F:{getattr(fg, 'title', '')}|{getattr(fg, 'process', '')}")
+    for win in getattr(snapshot, "window_list", None) or []:
+        parts.append(f"W:{getattr(win, 'title', '')}")
+    for el in getattr(snapshot, "elements", None) or []:
+        parts.append(f"E:{getattr(el, 'name', '')}|{getattr(el, 'control_type', '')}")
+    return hashlib.sha1("\n".join(parts).encode("utf-8", "replace")).hexdigest()
 
 
 @dataclass
@@ -235,6 +268,11 @@ class Agent:
         self._repeat_run = 0
         # "瞎点"计数：连续多少步界面读不出任何元素
         self._blind_run = 0
+        # 空转检测用的状态（每次 run 重置）
+        self._empty_replies = 0        # 连续多少轮没给出可执行动作
+        self._stall = 0                # 连续多少轮只读动作拿到完全相同的内容
+        self._last_read_fp: dict[str, str] = {}
+        self._last_screen = ""
         if snapshot is not None and not snapshot.elements:
             self._blind_run = 1
 
@@ -278,18 +316,34 @@ class Agent:
                                          for c in response.tool_calls],
                              ms=response.elapsed_ms)
 
-            # ---- 模型没给动作 ----
+            # ---- 模型没给动作（纯说话，或参数被截断）----
             if not response.tool_calls:
                 text = (response.content or "").strip()
                 if step >= cfg.max_steps or remaining <= 0:
                     run.summary = text or "达到最大步数，任务未确认完成"
                     stopped = "达到最大步数"
                     break
+                self._empty_replies += 1
                 messages.append({"role": "assistant", "content": text or "(空)"})
-                last_error = ("你上一轮没有调用任何动作。请调用一个动作来推进任务，"
-                              "完成后调用 finish。")
                 yield self._emit("narration", text=text)
+                if response.bad_tool_args or response.finish_reason == "length":
+                    # 参数被截断：这不是"模型偷懒"，是输出长度不够。以前会把半截参数
+                    # 当动作发出去，执行器报"缺少必填参数"，模型再原样重发一遍。
+                    # 现在明确告诉它"被截断了，写短点"，它才有可能真的改写法。
+                    last_error = ("你上一轮的动作参数不是完整 JSON（输出被截断），所以没有执行。"
+                                  "请把脚本/参数写短，或拆成几次调用；不要再发同样长度的长内容。")
+                else:
+                    last_error = ("你上一轮没有调用任何动作。请调用一个动作来推进任务，"
+                                  "完成后调用 finish。")
+                if self._empty_replies >= MAX_EMPTY_REPLIES:
+                    run.summary = text or (f"连续 {self._empty_replies} 轮没有给出可执行的动作，"
+                                                   f"已停止以免继续空转")
+                    stopped = f"连续 {self._empty_replies} 轮未给出动作"
+                    yield self._emit("error", message=run.summary)
+                    break
                 continue
+
+            self._empty_replies = 0
 
             # ---- 执行动作（只执行第一个，保证状态推演可控）----
             messages.append({
@@ -349,9 +403,10 @@ class Agent:
             run.actions.append(result.as_dict())
             yield self._emit("result", step=step, result=result.as_dict())
 
+            rendered = result.to_text()
             messages.append({
                 "role": "tool", "tool_call_id": primary.id,
-                "content": result.to_text()[: cfg.max_observation_chars],
+                "content": clip_text(rendered, cfg.max_observation_chars),
             })
             for extra in response.tool_calls[1:]:
                 messages.append({
@@ -386,6 +441,47 @@ class Agent:
                 last_error = result.error or result.reason or "未知错误"
                 if result.denied:
                     last_error += "（该动作被安全策略拒绝，请换一个合法做法）"
+
+            # ---- 无进展检测（纯本地，不额外调用模型，零 token）----
+            # 判据只用在**只读动作**上：写动作（click / type / …）即使回同一句话，
+            # 真实界面也可能已经变了，不能因为回显一样就判它没进展。
+            # 只读动作反复读到一模一样的内容，就是标准的空转。
+            action_def = None
+            try:
+                action_def = self.executor.registry.get(primary.name)
+            except Exception:
+                action_def = None
+            readonly = action_def is not None and not action_def.mutates
+
+            screen_now = _screen_signature(snapshot)
+            moved = screen_now != self._last_screen
+            self._last_screen = screen_now
+
+            if not readonly or moved:
+                self._stall = 0
+            elif not result.ok and not result.denied:
+                # 真的报错了（不是被拦下），说明状态确实变了，重新计数
+                self._stall = 0
+            else:
+                fingerprint = hashlib.sha1(
+                    rendered.encode("utf-8", "replace")).hexdigest()
+                if self._last_read_fp.get(primary.name) == fingerprint:
+                    self._stall += 1
+                else:
+                    self._stall = 0
+                self._last_read_fp[primary.name] = fingerprint
+
+            if self._stall >= STALL_STOP_STEPS:
+                run.summary = (f"连续 {self._stall} 轮用同样的方式读到的内容和之前完全一样，"
+                               f"没有任何新信息，已停止以免继续空转。卡在动作 {primary.name}。")
+                stopped = "无进展止损"
+                yield self._emit("error", message=run.summary)
+                break
+            if self._stall >= STALL_WARN_STEPS:
+                last_error = (f"你已经连续 {self._stall} 轮拿到完全相同的内容，"
+                              f"说明这样读不到新信息。立刻换一种做法：换动作、换参数，"
+                              f"或直接 finish 说明卡在哪。")
+                yield self._emit("stalled", step=step, count=self._stall)
 
             if cfg.step_pause > 0:
                 time.sleep(cfg.step_pause)

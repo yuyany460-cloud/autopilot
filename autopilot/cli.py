@@ -300,6 +300,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(_c(f"   ❌ {data.get('error')}", "red"))
         elif kind == "narration":
             print(_c(f"   （模型未给动作）{event.get('text', '')[:200]}", "yellow"))
+        elif kind == "stalled":
+            print(_c(f"   ⏳ 连续 {event.get('count')} 轮读到的内容完全一样，没有新信息", "yellow"))
         elif kind == "error":
             print(_c(f"   ⚠ {event.get('message')}", "red"))
         elif kind == "finished":

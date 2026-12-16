@@ -67,6 +67,9 @@ class FakeRegistry:
     def __init__(self) -> None:
         self.actions = {
             "observe": Action("observe", "观察", [], lambda: None, Danger.SAFE),
+            # 只读动作：空转检测只对它生效（写动作回显一样不代表没进展）
+            "peek": Action("peek", "只读读取", [], lambda: None, Danger.SAFE,
+                           mutates=False),
             "notify": Action("notify", "通知", [Param("title", required=True)],
                              lambda title="": {"ok": True}, Danger.SAFE),
             "finish": Action("finish", "结束", [Param("summary", required=True)],
@@ -80,6 +83,9 @@ class FakeRegistry:
                                                   "parameters": a.schema()}}
                 for n, a in self.actions.items()
                 if allow_danger or a.danger != Danger.HIGH]
+
+    def get(self, name):
+        return self.actions.get(str(name))
 
 
 class FakeExecutor:
@@ -226,6 +232,59 @@ def test_text_only_reply_gets_nudged() -> None:
     # 第二轮发给模型的消息里应包含催促
     second = llm.messages_seen[1]
     assert any("没有调用任何动作" in str(m.get("content")) for m in second)
+
+
+# --------------------------------------------------------------------------
+# 空转的两条硬上界
+#
+# 日志实测：一次考试跑了 87 步，其中 82% 是"读信息"，同一张图被读 3 次、
+# 同一页全文重读 2 次。软提示对它无效——所以要有一条本地止损线：
+# 最坏情况下空转也只烧固定几步，绝不把整个步数预算赔进去。
+# --------------------------------------------------------------------------
+
+
+def test_endless_narration_stops_instead_of_spinning() -> None:
+    """连续只说话不动作，必须在固定轮数后停下，而不是一路问到 max_steps。"""
+    from autopilot.agent import MAX_EMPTY_REPLIES
+
+    executor = FakeExecutor([])
+    llm = FakeLLM([LLMResponse(content="我再想想") for _ in range(20)])
+    agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=40)
+    run = agent.run()
+    assert not run.success
+    assert "未给出动作" in run.stopped_reason
+    assert len(llm.messages_seen) == MAX_EMPTY_REPLIES, "应当止损，而不是继续问下去"
+    assert executor.calls == [], "没给出动作时不应该执行任何东西"
+
+
+def test_truncated_arguments_are_never_executed() -> None:
+    """参数被截断的那一轮，不能把半截参数当动作执行。"""
+    executor = FakeExecutor([])
+    llm = FakeLLM([LLMResponse(content="", bad_tool_args=True),
+                   _call("finish", {"summary": "好了"})])
+    agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=5)
+    run = agent.run()
+    assert [c[0] for c in executor.calls] == ["finish"]
+    assert run.success
+    nudge = " ".join(str(m.get("content")) for m in llm.messages_seen[1])
+    assert "截断" in nudge, "要明确告诉模型'你是被截断了'，它才会改写短一点"
+
+
+def test_repeated_identical_reads_stop_before_burning_the_budget() -> None:
+    """反复读到完全相同的内容，必须在固定步数内止损。
+
+    参数每步都换（所以不会触发"同一动作+同一参数"的熔断），但读回来的内容
+    一模一样——这正是日志里"同一张图读 3 次、同一页全文读 2 次"的形态。
+    """
+    from autopilot.agent import STALL_STOP_STEPS
+
+    executor = FakeExecutor([])
+    llm = FakeLLM([_call("peek", {"what": str(i)}) for i in range(20)])
+    agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=40)
+    run = agent.run()
+    assert "无进展" in run.stopped_reason
+    assert len(executor.calls) <= STALL_STOP_STEPS + 2, \
+        f"空转止损太晚，执行了 {len(executor.calls)} 次"
 
 
 def test_only_first_tool_call_is_executed() -> None:
