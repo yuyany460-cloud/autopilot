@@ -74,7 +74,9 @@ class ActionResult:
             "denied": self.denied, "dry_run": self.dry_run, "error": self.error,
             "reason": self.reason, "ms": round(self.ms, 1),
             "output": _render_output(self.output, 1500),
-            "observation": self.observation[:1500],
+            # 和 to_text() 用同一套截断规则：日志里看到的必须和模型看到的一致，
+            # 否则复盘时会误判"模型明明能看到这个按钮"。以前这里是裸切片，静默砍。
+            "observation": clip_text(self.observation, 1500),
             "finished": self.finished, "success": self.success,
         }
 

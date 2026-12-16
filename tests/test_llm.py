@@ -161,6 +161,28 @@ def test_truncated_output_is_retried_once_with_a_bigger_budget() -> None:
     assert resp.finish_reason == "stop"
 
 
+def test_max_tokens_downgrades_all_the_way_until_the_model_accepts_it() -> None:
+    """模型上限可能只有 2000：只退一档到 4096 会二次 400、整个任务挂掉。
+
+    所以要按阶梯一路往下退（8192 → 4096 → 2048 → 1024）。
+    """
+
+    class _Small(LLMClient):
+        def __init__(self) -> None:
+            super().__init__(LLMConfig(api_key="sk-test", model="m"))
+            self.sent: list[int] = []
+
+        def _post(self, path, body):
+            self.sent.append(body["max_tokens"])
+            if body["max_tokens"] > 2048:
+                raise LLMError("HTTP 400 Bad Request: max_tokens is too large")
+            return _reply(content="ok")
+
+    client = _Small()
+    assert client.chat([{"role": "user", "content": "x"}]).content == "ok"
+    assert client.sent == [8192, 4096, 2048], f"降级阶梯不对：{client.sent}"
+
+
 def test_tools_are_included_in_request() -> None:
     client = _Stub(_reply(content="ok"))
     tools = [{"type": "function", "function": {"name": "click", "description": "d",

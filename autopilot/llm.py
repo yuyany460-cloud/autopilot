@@ -36,6 +36,12 @@ _ENV_MODEL = ("AUTOPILOT_MODEL", "DEEPSEEK_MODEL", "OPENAI_MODEL")
 # 输出被截断时，本地重试能放大到的上限。再大就会撞模型侧的硬限制。
 MAX_OUTPUT_CEILING = 16384
 
+# max_tokens 被服务端 400 拒绝时，按这个阶梯逐级往下退。
+# 为什么要多档：各家模型的输出上限差得很远（DeepSeek 8192，Qwen 主流 8192，
+# 但老的开源模型可能只有 1500~2000）。只退一档到 4096 的话，上限 2000 的模型
+# 会连着 400 两次，整个任务直接挂。
+OUTPUT_BUDGET_STEPS = (8192, 4096, 2048, 1024)
+
 
 class LLMError(RuntimeError):
     """LLM 调用失败。"""
@@ -360,17 +366,20 @@ class LLMClient:
         payload.update(self.config.extra_body)
 
         budget = int(payload.get("max_tokens") or 0)
-        try:
-            response = self._complete(payload)
-        except LLMError as exc:
-            # 有的模型/代理上限就是 4096，给大了直接 400。降级再试一次，
-            # 免得"为了修空转"反而让任务完全跑不起来。
-            if budget > 4096 and "400" in str(exc):
-                self._log("warn", f"⚠ 模型不接受 max_tokens={budget}，降级到 4096 重试")
-                budget = 4096
-                payload = {**payload, "max_tokens": budget}
+        while True:
+            try:
                 response = self._complete(payload)
-            else:
+                break
+            except LLMError as exc:
+                # 400 = 请求本身不合法，这里最常见的就是 max_tokens 超过模型上限。
+                # 一级一级往下退，直到能跑；退到底还不行就把错误原样抛出去。
+                smaller = next((v for v in OUTPUT_BUDGET_STEPS if v < budget), 0)
+                if "400" in str(exc) and smaller:
+                    self._log("warn",
+                              f"⚠ 模型不接受 max_tokens={budget}，降到 {smaller} 重试")
+                    budget = smaller
+                    payload = {**payload, "max_tokens": budget}
+                    continue
                 raise
 
         # 输出撞到 max_tokens（finish_reason=length）：动作参数十有八九是半截 JSON，
