@@ -1721,16 +1721,17 @@ def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
         "一次就能拿到题目，不需要再用 browser_eval 猜结构。",
         [P("max_chars", "integer", "最多返回字符数", default=6000),
          P("selector", "string", "只取某个元素内的文本", default="body"),
-         P("depth", "integer", "iframe 递归层数上限", default=4)],
+         P("depth", "integer", "iframe 递归层数上限", default=4),
+         P("offset", "integer", "从第几个字符开始返回，用于分段续读（返回值里会告诉你下一页 offset）",
+           default=0)],
         danger=Danger.SAFE, category="浏览器", mutates=False)
     def _browser_get_text(max_chars: int = 6000, selector: str = "body",
-                          depth: int = 4) -> str:
+                          depth: int = 4, offset: int = 0) -> str:
         # 走通用的 eval 通道下发"穿透同源 iframe"的收集脚本，而不是扩展的 text 通道。
         # 原因：MV3 扩展**不会热重载**，磁盘上改了 background.js 也要用户去
         # edge://extensions 点一次「重新加载」才生效；而 eval 通道对现役扩展立即可用。
         out = _ext_call(ctx, "eval", {"script": _frame_text_script(str(selector), int(depth))},
-                        lambda d: (re.sub(r"\n{3,}", "\n\n", (d or "").strip())[: int(max_chars)]
-                                   or "（页面没有可见文本）"))
+                        lambda d: _text_span(d, offset, max_chars))
         if out is not None:
             return out
 
@@ -1756,7 +1757,7 @@ def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
                         url = ""
                     chunks.append(f"--- frame#{idx} {url} ---\n{text}")
             joined = "\n\n".join(chunks)
-            return joined[: int(max_chars)] if joined else "（页面没有可见文本）"
+            return _text_span(joined, offset, max_chars)
 
         return _browser_call(ctx, _do, "browser_get_text", state=False)
 
@@ -2878,6 +2879,29 @@ def _frame_text_script(selector: str, depth: int) -> str:
         "return chunks.join('\\n\\n');"
         "})()"
     )
+
+
+def _text_span(text: Any, offset: int, max_chars: int) -> str:
+    """按 offset / max_chars 切一段网页正文，**截断时把全文字数说清楚**。
+
+    以前的写法是 `text[:max_chars]`，模型完全不知道后面还有几千字，
+    只好一次次换选择器、写更复杂的 JS 去"取剩下的部分"——每一轮都是几万
+    输入 token，这是实测里最贵的一类空转。把总长度和下一页 offset 直接写进
+    返回值，模型一次就知道该怎么续读。
+    """
+    body = re.sub(r"\n{3,}", "\n\n", str(text or "").strip())
+    if not body:
+        return "（页面没有可见文本）"
+    total = len(body)
+    start = max(0, int(offset or 0))
+    end = start + max(1, int(max_chars or 1))
+    if start >= total:
+        return f"（offset={start} 已超出全文长度 {total}，全文已读完，没有更多内容）"
+    chunk = body[start:end]
+    if end < total:
+        chunk += (f"\n…[已截断：全文 {total} 字符，本次返回第 {start}~{end} 个；"
+                  f"要看后面的请传 offset={end}]")
+    return chunk
 
 
 # 这些命令天生不吃 tabId：tabs 列清单，detach_all 拆所有，activate/close_tab 自己带。

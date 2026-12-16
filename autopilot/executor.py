@@ -61,9 +61,8 @@ class ActionResult:
         if not self.ok:
             return f"❌ 动作 {self.action} 执行失败：{self.error}"
 
-        body = self.observation
-        if not body:
-            body = _render_output(self.output, max_output)
+        body = _cut(self.observation, max_output) if self.observation \
+            else _render_output(self.output, max_output)
         return f"✅ {self.action} 完成（{self.ms:.0f}ms）\n{body}" if body else \
                f"✅ {self.action} 完成（{self.ms:.0f}ms）"
 
@@ -86,18 +85,33 @@ def _brief(params: dict[str, Any], limit: int = 200) -> dict[str, Any]:
     return out
 
 
+def _cut(text: str, max_len: int) -> str:
+    """超长就截断，但**必须留下痕迹**。
+
+    静默截断是空转的头号来源：模型只看到 3000 字的半篇文章，不知道后面还有，
+    于是换写法重读、把脚本写得更复杂去"取剩下的部分"，每试一次就白花一整轮。
+    把真实长度明确写出来，模型才知道该按字段精确取，而不是整页重跑。
+    """
+    if max_len and max_len > 0 and len(text) > max_len:
+        return (text[:max_len]
+                + f"\n…[已截断：原文 {len(text)} 字符，这里只显示了前 {max_len} 个。"
+                  f"需要后面的内容请按字段精确取，不要整页重读]")
+    return text
+
+
 def _render_output(value: Any, max_len: int) -> str:
     if value is None:
         return ""
     if isinstance(value, Snapshot):
         return value.render()
     if isinstance(value, str):
-        return value[:max_len]
-    try:
-        text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
-    except (TypeError, ValueError):
-        text = str(value)
-    return text[:max_len]
+        text = value
+    else:
+        try:
+            text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
+        except (TypeError, ValueError):
+            text = str(value)
+    return _cut(text, max_len)
 
 
 class AuditLog:

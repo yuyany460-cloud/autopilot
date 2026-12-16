@@ -33,9 +33,23 @@ _ENV_KEYS = ("AUTOPILOT_API_KEY", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "LLM_API
 _ENV_BASE = ("AUTOPILOT_BASE_URL", "DEEPSEEK_BASE_URL", "OPENAI_BASE_URL")
 _ENV_MODEL = ("AUTOPILOT_MODEL", "DEEPSEEK_MODEL", "OPENAI_MODEL")
 
+# 输出被截断时，本地重试能放大到的上限。再大就会撞模型侧的硬限制。
+MAX_OUTPUT_CEILING = 16384
+
 
 class LLMError(RuntimeError):
     """LLM 调用失败。"""
+
+
+def _sum_usage(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    """把两次请求的 usage 相加（比如"截断 + 重试"的两次都要算钱）。"""
+    out = dict(a)
+    for key, value in (b or {}).items():
+        if isinstance(value, (int, float)) and isinstance(out.get(key, 0), (int, float)):
+            out[key] = out.get(key, 0) + value
+        else:
+            out[key] = value
+    return out
 
 
 @dataclass
@@ -55,6 +69,9 @@ class LLMResponse:
     content: str = ""
     reasoning: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    # 这一轮的工具参数不是合法 JSON（几乎都是被 max_tokens 截断）。
+    # 单独标出来，好让上层"不执行、直接提示缩短"，而不是把一个半截动作丢给执行器。
+    bad_tool_args: bool = False
     finish_reason: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
     elapsed_ms: float = 0.0
@@ -67,7 +84,10 @@ class LLMConfig:
     api_key: str = ""
     model: str = DEFAULT_MODEL
     temperature: float = 0.0
-    max_tokens: int = 4096
+    # 输出上限，不是输出量：模型不需要就不会写。4096 对"带一大段 JS 的 browser_eval"
+    # 明显偏小，参数一被截断就变成半截 JSON → 执行失败 → 模型原样重发 → 再截断，
+    # 这是最典型的空转。8192 只是把天花板抬高，正常轮次的 completion 长度一点不变。
+    max_tokens: int = 8192
     timeout: float = 180.0
     retries: int = 3
     extra_body: dict[str, Any] = field(default_factory=dict)
@@ -339,6 +359,28 @@ class LLMClient:
             payload["tool_choice"] = tool_choice or "auto"
         payload.update(self.config.extra_body)
 
+        response = self._complete(payload)
+        # 输出撞到 max_tokens（finish_reason=length）：动作参数十有八九是半截 JSON，
+        # 拿去执行只会得到"缺少必填参数"，模型看不出是被截断，就原样重发、再被截断。
+        # 与其让它空转好几轮（每轮都是几万输入 token），不如本地放大预算重试一次。
+        budget = int(payload.get("max_tokens") or 0)
+        if response.finish_reason == "length" and 0 < budget < MAX_OUTPUT_CEILING:
+            bigger = min(budget * 2, MAX_OUTPUT_CEILING)
+            try:
+                retried = self._complete({**payload, "max_tokens": bigger})
+            except LLMError as exc:
+                # 有的模型侧不接受更大的 max_tokens（直接 400）。宁可沿用截断结果，
+                # 也不能因为"想修截断"反而把整个任务搞挂。
+                self._log("warn", f"⚠ 放大 max_tokens 重试失败（{exc}），沿用截断结果")
+            else:
+                self._log("warn", f"⚠ 输出被 max_tokens={budget} 截断，已按 {bigger} 重试一次")
+                # 两次请求的 token 都要算进账单，否则统计会严重低估真实花费
+                retried.usage = _sum_usage(response.usage, retried.usage)
+                response = retried
+        return response
+
+    def _complete(self, payload: dict[str, Any]) -> LLMResponse:
+        """真正发一次请求并解析；重试策略由 ``chat`` 负责。"""
         started = time.perf_counter()
         raw = self._post("/chat/completions", payload)
         elapsed = (time.perf_counter() - started) * 1000
@@ -348,24 +390,33 @@ class LLMClient:
         choices = raw.get("choices") or []
         if not choices:
             raise LLMError(f"响应里没有 choices：{str(raw)[:300]}")
-        message = choices[0].get("message") or {}
+        choice = choices[0]
+        message = choice.get("message") or {}
 
         calls: list[ToolCall] = []
+        broken = False
         for item in message.get("tool_calls") or []:
             fn = item.get("function") or {}
             raw_args = fn.get("arguments") or "{}"
             try:
                 args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-            except json.JSONDecodeError:
-                args = {"_raw": raw_args}
+            except (json.JSONDecodeError, TypeError, ValueError):
+                # 参数不是完整 JSON（基本都是被截断）。**绝不**把它当动作发出去：
+                # 以前塞成 {"_raw": ...}，执行器只会报"缺少必填参数：script"，
+                # 模型看不到"我被截断了"这个事实，于是一路原样重发。
+                broken = True
+                continue
             calls.append(ToolCall(id=str(item.get("id") or f"call_{len(calls)}"),
                                   name=str(fn.get("name") or ""), arguments=args))
+        if broken:
+            calls = []
 
         return LLMResponse(
             content=str(message.get("content") or ""),
             reasoning=str(message.get("reasoning_content") or ""),
             tool_calls=calls,
-            finish_reason=str(choices[0].get("finish_reason") or ""),
+            bad_tool_args=broken,
+            finish_reason=str(choice.get("finish_reason") or ""),
             usage=raw.get("usage") or {},
             elapsed_ms=round(elapsed, 1),
             raw=raw,

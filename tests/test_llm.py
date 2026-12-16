@@ -76,16 +76,18 @@ def test_resolved_fills_defaults(tmp_path) -> None:
 class _Stub(LLMClient):
     """拦截 HTTP 层，返回构造好的响应。"""
 
-    def __init__(self, payload, **kw):
+    def __init__(self, payload, *more, **kw):
         super().__init__(LLMConfig(api_key="sk-test", model="m"), **kw)
+        self.payloads = [payload, *more]
         self.payload = payload
         self.sent: list[dict] = []
 
     def _post(self, path, body):
         self.sent.append({"path": path, "body": body})
-        if isinstance(self.payload, Exception):
-            raise self.payload
-        return self.payload
+        payload = self.payloads.pop(0) if len(self.payloads) > 1 else self.payloads[0]
+        if isinstance(payload, Exception):
+            raise payload
+        return payload
 
 
 def _reply(content=None, tool_calls=None, usage=None):
@@ -115,11 +117,33 @@ def test_tool_call_parsing() -> None:
     assert call.as_message_part()["function"]["name"] == "click"
 
 
-def test_malformed_tool_arguments_do_not_crash() -> None:
+def test_malformed_tool_arguments_are_not_turned_into_actions() -> None:
+    """半截 JSON 绝不能变成"动作"。
+
+    以前会塞成 ``{"_raw": ...}`` 交给执行器，执行器只会报"缺少必填参数"，
+    模型看不出是自己被截断，就原样重发一遍——这就是最典型的空转。
+    """
     client = _Stub(_reply(tool_calls=[{
         "id": "c", "function": {"name": "click", "arguments": "{不是合法 json"}}]))
     resp = client.chat([{"role": "user", "content": "x"}])
-    assert resp.tool_calls[0].arguments.get("_raw")
+    assert resp.tool_calls == [], "参数不完整的调用不能当动作发出去"
+    assert resp.bad_tool_args is True, "必须把'参数坏了'这件事单独标出来"
+
+
+def test_truncated_output_is_retried_once_with_a_bigger_budget() -> None:
+    """finish_reason=length 说明输出被截断，本地放大预算重试一次。"""
+    truncated = _reply(tool_calls=[{
+        "id": "c", "function": {"name": "browser_eval", "arguments": '{"script": "(() => {'}}])
+    truncated["choices"][0]["finish_reason"] = "length"
+    good = _reply(tool_calls=[{
+        "id": "c", "function": {"name": "browser_eval",
+                                "arguments": '{"script": "1"}'}}])
+    client = _Stub(truncated, good)
+    resp = client.chat([{"role": "user", "content": "x"}])
+    assert len(client.sent) == 2, "截断后应该重试一次"
+    assert client.sent[1]["body"]["max_tokens"] > client.sent[0]["body"]["max_tokens"]
+    assert resp.tool_calls[0].arguments["script"] == "1"
+    assert resp.finish_reason == "stop"
 
 
 def test_tools_are_included_in_request() -> None:

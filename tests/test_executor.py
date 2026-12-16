@@ -60,6 +60,21 @@ def test_action_exception_is_captured_not_raised(ctx) -> None:
     assert "boom" in result.to_text()
 
 
+def test_long_output_is_cut_with_a_visible_marker() -> None:
+    """超长结果必须留下截断痕迹。
+
+    静默截断会让模型以为"页面就这么长"，于是反复重读、写更复杂的脚本去取
+    剩下的部分——这是实测里最贵的一类空转。把真实长度写出来，它才知道
+    该按字段精确取。
+    """
+    from autopilot.executor import ActionResult
+
+    result = ActionResult(action="read", output="字" * 5000)
+    text = result.to_text(max_output=3000)
+    assert "已截断" in text
+    assert "5000" in text, "必须写出原文总长度"
+
+
 def test_high_danger_denied_by_default(ctx) -> None:
     ex = _build(ctx)
     result = ex.run("dangerous", {})
