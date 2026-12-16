@@ -75,6 +75,16 @@ def test_long_output_is_cut_with_a_visible_marker() -> None:
     assert "5000" in text, "必须写出原文总长度"
 
 
+def test_observation_is_not_clipped_by_the_output_limit() -> None:
+    """``observation`` 是重新感知到的界面，没法分段续读，不能被 output 的
+    3000 上限顺手砍掉——那样会凭空少看 2000 字界面信息。"""
+    from autopilot.executor import ActionResult
+
+    result = ActionResult(action="click", observation="元素" * 2500)   # 5000 字符
+    text = result.to_text(max_output=3000)
+    assert text.count("元素") == 2500, "observation 一个字符都不该少"
+
+
 def test_high_danger_denied_by_default(ctx) -> None:
     ex = _build(ctx)
     result = ex.run("dangerous", {})

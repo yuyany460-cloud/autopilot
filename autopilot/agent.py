@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterator
 
 from . import prompts
 from .context import ActionContext
-from .executor import ActionResult, Executor
+from .executor import ActionResult, Executor, clip_text
 from .llm import LLMClient, LLMError, LLMResponse
 from .perceive import Snapshot
 
@@ -406,7 +406,7 @@ class Agent:
             rendered = result.to_text()
             messages.append({
                 "role": "tool", "tool_call_id": primary.id,
-                "content": rendered[: cfg.max_observation_chars],
+                "content": clip_text(rendered, cfg.max_observation_chars),
             })
             for extra in response.tool_calls[1:]:
                 messages.append({

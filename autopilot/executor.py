@@ -61,8 +61,10 @@ class ActionResult:
         if not self.ok:
             return f"❌ 动作 {self.action} 执行失败：{self.error}"
 
-        body = _cut(self.observation, max_output) if self.observation \
-            else _render_output(self.output, max_output)
+        # observation 是"动作之后重新感知到的界面"，它没法像文本那样分段续读，
+        # 所以这里保持原样（由 agent 按 max_observation_chars 统一裁剪并留痕），
+        # 只有 output 文本才在这里截断。
+        body = self.observation or _render_output(self.output, max_output)
         return f"✅ {self.action} 完成（{self.ms:.0f}ms）\n{body}" if body else \
                f"✅ {self.action} 完成（{self.ms:.0f}ms）"
 
@@ -85,7 +87,7 @@ def _brief(params: dict[str, Any], limit: int = 200) -> dict[str, Any]:
     return out
 
 
-def _cut(text: str, max_len: int) -> str:
+def clip_text(text: str, max_len: int) -> str:
     """超长就截断，但**必须留下痕迹**。
 
     静默截断是空转的头号来源：模型只看到 3000 字的半篇文章，不知道后面还有，
@@ -111,7 +113,7 @@ def _render_output(value: Any, max_len: int) -> str:
             text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
         except (TypeError, ValueError):
             text = str(value)
-    return _cut(text, max_len)
+    return clip_text(text, max_len)
 
 
 class AuditLog:

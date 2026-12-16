@@ -359,11 +359,23 @@ class LLMClient:
             payload["tool_choice"] = tool_choice or "auto"
         payload.update(self.config.extra_body)
 
-        response = self._complete(payload)
+        budget = int(payload.get("max_tokens") or 0)
+        try:
+            response = self._complete(payload)
+        except LLMError as exc:
+            # 有的模型/代理上限就是 4096，给大了直接 400。降级再试一次，
+            # 免得"为了修空转"反而让任务完全跑不起来。
+            if budget > 4096 and "400" in str(exc):
+                self._log("warn", f"⚠ 模型不接受 max_tokens={budget}，降级到 4096 重试")
+                budget = 4096
+                payload = {**payload, "max_tokens": budget}
+                response = self._complete(payload)
+            else:
+                raise
+
         # 输出撞到 max_tokens（finish_reason=length）：动作参数十有八九是半截 JSON，
         # 拿去执行只会得到"缺少必填参数"，模型看不出是被截断，就原样重发、再被截断。
         # 与其让它空转好几轮（每轮都是几万输入 token），不如本地放大预算重试一次。
-        budget = int(payload.get("max_tokens") or 0)
         if response.finish_reason == "length" and 0 < budget < MAX_OUTPUT_CEILING:
             bigger = min(budget * 2, MAX_OUTPUT_CEILING)
             try:
@@ -408,7 +420,9 @@ class LLMClient:
                 continue
             calls.append(ToolCall(id=str(item.get("id") or f"call_{len(calls)}"),
                                   name=str(fn.get("name") or ""), arguments=args))
-        if broken:
+        if broken and choice.get("finish_reason") == "length":
+            # 整体被截断时，合法的那几条也未必完整，整批作废更安全；
+            # 否则只丢掉坏的那一条，别把同一轮里合法的调用一起废掉（那是白丢一轮）。
             calls = []
 
         return LLMResponse(

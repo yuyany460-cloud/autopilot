@@ -130,6 +130,21 @@ def test_malformed_tool_arguments_are_not_turned_into_actions() -> None:
     assert resp.bad_tool_args is True, "必须把'参数坏了'这件事单独标出来"
 
 
+def test_bad_arguments_do_not_throw_away_good_calls_in_the_same_round() -> None:
+    """同一轮里有一条参数坏了，不能把合法的那些一起废掉（那是白丢一轮）。
+
+    只有整体被截断（finish_reason=length）时才整批作废——那种情况下
+    后面几条本来也不可信。
+    """
+    client = _Stub(_reply(tool_calls=[
+        {"id": "a", "function": {"name": "click", "arguments": '{"element": "E1"}'}},
+        {"id": "b", "function": {"name": "click", "arguments": "{坏了"}},
+    ]))
+    resp = client.chat([{"role": "user", "content": "x"}])
+    assert [c.id for c in resp.tool_calls] == ["a"], "合法的那条要留着"
+    assert resp.bad_tool_args is True
+
+
 def test_truncated_output_is_retried_once_with_a_bigger_budget() -> None:
     """finish_reason=length 说明输出被截断，本地放大预算重试一次。"""
     truncated = _reply(tool_calls=[{
