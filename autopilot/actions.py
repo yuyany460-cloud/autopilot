@@ -242,23 +242,44 @@ class MEMORYSTATUSEX(ctypes.Structure):
     ]
 
 
-_TOP_RETURN_RE = re.compile(r"^\s*return\b", re.M)
-_JS_CALLABLE_RE = re.compile(r"^\s*(?:\(|async\s*\(|function\b|async\s+function\b)")
+_ILLEGAL_RETURN = "Illegal return statement"
+# 顶层 return 是 Illegal return；顶层 await 在 eval 里也不合法。
+# 两者都说明"这段代码需要被包进函数体才能跑"，所以都走重试。
+_EVAL_RETRY_HINTS = (_ILLEGAL_RETURN, "await is only valid")
 
 
-def _wrap_js(script: str) -> str:
-    """把顶层写了 ``return`` 的脚本包一层 IIFE。
+def _eval_script(call, script: str):
+    """先按原样执行，**只有真的报顶层 return** 才重试包裹一次。
 
-    模型很爱写 ``return [...document.querySelectorAll('input')]``：顶层 ``return``
-    在 eval 里是 SyntaxError，一步直接报废，还得再花一步重写（实测 2026-12-09
-    15:14 的 PTA 运行第 31 步）。包一层既合法，又不动本来就写对的脚本。
+    为什么不"先猜再包"：猜要用正则判断 return 在不在顶层，而
+    ``const y = (n) => { return n + 1; }``、模板字符串里的 return、甚至
+    ``{ return: 1 }`` 都会被误判；一旦误包，脚本里的 const/let 就从全局
+    掉进函数作用域，返回值也变成 undefined —— 比不修更糟。
+
+    为什么"先执行再重试"没有副作用：顶层 return 是**语法错误**，V8 在解析
+    阶段就抛，一条语句都不会执行。所以重试不会让代码跑两遍。
+
+    合法脚本完全走原路径（只调一次 ``call``），作用域和返回值语义不变。
     """
-    text = str(script).strip()
-    if not text or _JS_CALLABLE_RE.match(text):
-        return script
-    if _TOP_RETURN_RE.search(text):
-        return "(() => {\n" + str(script) + "\n})()"
-    return script
+    text = str(script)
+    try:
+        return call(text)
+    except Exception as exc:
+        if not any(hint in str(exc) for hint in _EVAL_RETRY_HINTS):
+            raise            # 别的错不重试，原样抛出
+        original = exc
+
+    # 顶层 return：包成 IIFE 再执行一次
+    try:
+        return call(f"(() => {{\n{text}\n}})()")
+    except Exception:
+        pass
+    # 脚本同时带顶层 await：普通 IIFE 会变成新的语法错误，改 async IIFE。
+    # 扩展的 evaluate 默认 awaitPromise=true，Playwright 也会 await Promise。
+    try:
+        return call(f"(async () => {{\n{text}\n}})()")
+    except Exception:
+        raise original from None
 
 
 def _memory_info() -> dict[str, Any]:
@@ -1835,15 +1856,17 @@ def _register_浏览器(reg: "Registry", ctx: "ActionContext") -> None:
         # 第二次声明在同名执行上下文里是 SyntaxError，扩展退化成 IIFE 求值，
         # 于是连续三次返回 None、连着报三次"没有受控浏览器"。
         if _ext(ctx) is not None:
-            out = _ext_call(ctx, "eval", {"script": _wrap_js(script)})
+            out = _eval_script(lambda s: _ext_call(ctx, "eval", {"script": s}), script)
             if out is None:
                 return ("脚本执行完了，但没有返回值。要拿数据就让它最后一句是表达式"
                         "（比如 JSON.stringify(...)），或者自己包一层"
                         "「(function(){ ...; return 值; })()」——"
                         "另外别重复 const/let 同名变量，同一个页面上下文里会 SyntaxError。")
             return out
-        return _browser_call(ctx, lambda page: page.evaluate(_wrap_js(script)),
-                             "browser_eval", state=False)
+        return _eval_script(
+            lambda s: _browser_call(ctx, lambda page: page.evaluate(s),
+                                    "browser_eval", state=False),
+            script)
 
     @reg.action(
         "browser_type",

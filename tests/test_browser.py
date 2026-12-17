@@ -576,15 +576,27 @@ def test_prompt_explains_login_choice() -> None:
     assert "browser_open" in SYSTEM_PROMPT
 
 
-def test_wrap_js_wraps_top_level_return() -> None:
-    """顶层 return 在 eval 里是 SyntaxError：一步报废还要再花一步重写。
+def test_eval_retries_only_when_the_vm_really_rejects_top_level_return() -> None:
+    """顶层 return 在 eval 里是 SyntaxError：先原样跑，真报错才包一层重试。
 
     实测 2026-12-09 15:14 的 PTA 运行第 31 步就是这样废掉的。
+    注意：不再用正则"先猜再包"——那会误伤 `const y = (n) => { return n + 1; }`
+    这类合法脚本，把它的全局声明和返回值都搞坏。
     """
-    from autopilot.actions import _wrap_js
+    from autopilot.actions import _eval_script
 
-    assert _wrap_js("return 1") == "(() => {\nreturn 1\n})()"
-    assert _wrap_js("const a = 1;\nreturn a").startswith("(() => {")
-    assert _wrap_js("(() => 1)()") == "(() => 1)()"
-    assert _wrap_js("function f() { return 2; }") == "function f() { return 2; }"
-    assert _wrap_js("JSON.stringify([1])") == "JSON.stringify([1])"
+    calls: list[str] = []
+
+    def call(script: str):
+        calls.append(script)
+        if script == "return 1":
+            raise RuntimeError("SyntaxError: Illegal return statement")
+        return 1
+
+    assert _eval_script(call, "return 1") == 1
+    assert calls == ["return 1", "(() => {\nreturn 1\n})()"]
+
+    legal = "const y = (n) => { return n + 1; }; y(1)"
+    calls.clear()
+    _eval_script(lambda s: calls.append(s) or 2, legal)
+    assert calls == [legal], "合法脚本必须只执行一次、不被包裹"
