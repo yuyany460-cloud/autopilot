@@ -21,7 +21,7 @@ from typing import Any, Callable, Iterator
 
 from . import prompts
 from .context import ActionContext
-from .executor import ActionResult, Executor
+from .executor import ActionResult, Executor, clip_text
 from .llm import LLMClient, LLMError, LLMResponse
 from .perceive import Snapshot
 
@@ -38,6 +38,17 @@ BLIND_BLOCK_STEPS = 8
 # 这些动作是"按坐标/元素点"，在瞎点状态下最该被拦住
 CLICK_ACTIONS = {"click", "double_click", "right_click", "drag", "scroll",
                  "move_mouse", "browser_click"}
+
+# 连续多少轮"没给出任何可执行动作"就直接停。空转不是模型坏，是它在等一个
+# 它永远等不到的东西（参数被截断、结果被截断、或者一直在说"我再看看"）。
+MAX_EMPTY_REPLIES = 4
+
+# 同一轮里跟在第一个动作后面的**只读**动作一起执行完再回给模型。
+# 真实教训：一轮发 4 个 read_image，只跑第 1 个，剩下 3 个各占一整轮 LLM
+# （每轮 2~10 秒，这才是时间大头）。只读动作没有副作用，批量执行不会让
+# 状态推演失控；写动作仍严格只执行第一个。
+BATCH_READ_CHARS = 1500
+_NO_BATCH = frozenset({"finish", "ask_human"})
 
 # 对话历史的大小上限（按字符粗略折算，中英混排约 1.9 字符 = 1 token）。
 #
@@ -233,6 +244,8 @@ class Agent:
         # 重复动作熔断用的状态（每次 run 重置）
         self._last_signature: tuple[str, str] | None = None
         self._repeat_run = 0
+        # 连续"没给出任何可执行动作"的轮数。软提示对空转无效，这里给个硬上界。
+        self._empty_run = 0
         # "瞎点"计数：连续多少步界面读不出任何元素
         self._blind_run = 0
         if snapshot is not None and not snapshot.elements:
@@ -281,6 +294,15 @@ class Agent:
             # ---- 模型没给动作 ----
             if not response.tool_calls:
                 text = (response.content or "").strip()
+                self._empty_run += 1
+                run.steps = step
+                if self._empty_run >= MAX_EMPTY_REPLIES:
+                    # 硬上界：日志里出现过连续 4 轮"我再想想"，把步数全烧在说话上。
+                    run.summary = (f"连续 {self._empty_run} 轮没有给出任何动作，"
+                                   f"已停止以免继续空转。最后说的话：{text[:400]}")
+                    stopped = "连续未给出动作"
+                    yield self._emit("error", message=run.summary)
+                    break
                 if step >= cfg.max_steps or remaining <= 0:
                     run.summary = text or "达到最大步数，任务未确认完成"
                     stopped = "达到最大步数"
@@ -346,19 +368,33 @@ class Agent:
                 result = self.executor.run(primary.name, primary.arguments)
 
             run.steps = step
+            self._empty_run = 0
             run.actions.append(result.as_dict())
             yield self._emit("result", step=step, result=result.as_dict())
 
             messages.append({
                 "role": "tool", "tool_call_id": primary.id,
-                "content": result.to_text()[: cfg.max_observation_chars],
+                "content": clip_text(result.to_text(), cfg.max_observation_chars),
             })
+            # 同一轮里跟在后面的**只读**动作一起跑完：一次读 4 张图不用占 4 轮。
+            # 写动作仍只执行第一个，保持"一轮一个状态变更"的可推演性。
             for extra in response.tool_calls[1:]:
+                defn = self.executor.registry.get(extra.name)
+                if defn is None or defn.mutates or extra.name in _NO_BATCH:
+                    messages.append({
+                        "role": "tool", "tool_call_id": extra.id,
+                        "content": ("（本轮已有另一个动作，写动作每轮只执行一个；"
+                                    "这个调用被忽略，请下一轮重新决定）"),
+                    })
+                    yield self._emit("skipped", name=extra.name)
+                    continue
+                extra_result = self.executor.run(extra.name, extra.arguments)
+                run.actions.append(extra_result.as_dict())
+                yield self._emit("result", step=step, result=extra_result.as_dict())
                 messages.append({
                     "role": "tool", "tool_call_id": extra.id,
-                    "content": "（本系统每轮只执行一个动作，此调用被忽略，请下一轮重新决定）",
+                    "content": clip_text(extra_result.to_text(), BATCH_READ_CHARS),
                 })
-                yield self._emit("skipped", name=extra.name)
 
             if result.snapshot is not None:
                 snapshot = result.snapshot

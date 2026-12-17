@@ -86,18 +86,31 @@ def _brief(params: dict[str, Any], limit: int = 200) -> dict[str, Any]:
     return out
 
 
+def clip_text(text: str, limit: int) -> str:
+    """截断，并且明确告诉模型"后面还有"。
+
+    静默截断是空转的元凶之一：模型以为读完了，发现不对又去重读、换更复杂的写法，
+    结果每轮都在重复干同一件事。留一句"原文多少字符、怎么继续读"，它就不用试了。
+    """
+    text = str(text)
+    if limit <= 0 or len(text) <= limit:
+        return text
+    return (f"{text[:limit]}\n…[已截断：原文 {len(text)} 字符，只显示前 {limit} 个。"
+            f"需要后面的内容请传 offset={limit} 继续读]")
+
+
 def _render_output(value: Any, max_len: int) -> str:
     if value is None:
         return ""
     if isinstance(value, Snapshot):
         return value.render()
     if isinstance(value, str):
-        return value[:max_len]
+        return clip_text(value, max_len)
     try:
         text = json.dumps(value, ensure_ascii=False, indent=2, default=str)
     except (TypeError, ValueError):
         text = str(value)
-    return text[:max_len]
+    return clip_text(text, max_len)
 
 
 class AuditLog:

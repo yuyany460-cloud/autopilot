@@ -66,7 +66,8 @@ class FakeContext:
 class FakeRegistry:
     def __init__(self) -> None:
         self.actions = {
-            "observe": Action("observe", "观察", [], lambda: None, Danger.SAFE),
+            "observe": Action("observe", "观察", [], lambda: None, Danger.SAFE,
+                              mutates=False),
             "notify": Action("notify", "通知", [Param("title", required=True)],
                              lambda title="": {"ok": True}, Danger.SAFE),
             "finish": Action("finish", "结束", [Param("summary", required=True)],
@@ -74,6 +75,9 @@ class FakeRegistry:
                                                  "summary": summary}, Danger.SAFE),
             "delete_path": Action("delete_path", "删除", [], lambda: None, Danger.HIGH),
         }
+
+    def get(self, name: str):
+        return self.actions.get(name)
 
     def openai_tools(self, allow_danger: bool = False, only=None):
         return [{"type": "function", "function": {"name": n, "description": a.description,
@@ -228,7 +232,11 @@ def test_text_only_reply_gets_nudged() -> None:
     assert any("没有调用任何动作" in str(m.get("content")) for m in second)
 
 
-def test_only_first_tool_call_is_executed() -> None:
+def test_write_action_followed_by_reads_executes_all_in_one_step() -> None:
+    """一轮里：一个写动作 + 若干只读动作 —— 只读的不用各占一整轮。
+
+    真实教训：一轮发 4 个 read_image，只跑第 1 个，剩下 3 个各烧一整轮 LLM。
+    """
     executor = FakeExecutor([])
     parallel = LLMResponse(tool_calls=[
         ToolCall(id="a", name="notify", arguments={"title": "1"}),
@@ -237,8 +245,36 @@ def test_only_first_tool_call_is_executed() -> None:
     llm = FakeLLM([parallel, _call("finish", {"summary": "done"})])
     agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=5)
     run = agent.run()
-    assert [c[0] for c in executor.calls] == ["notify", "finish"]
+    assert [c[0] for c in executor.calls] == ["notify", "observe", "finish"]
     assert run.success
+
+
+def test_second_write_action_is_still_ignored() -> None:
+    """两个写动作：仍只执行第一个——状态推演必须可控。"""
+    executor = FakeExecutor([])
+    parallel = LLMResponse(tool_calls=[
+        ToolCall(id="a", name="notify", arguments={"title": "1"}),
+        ToolCall(id="b", name="notify", arguments={"title": "2"}),
+    ])
+    llm = FakeLLM([parallel, _call("finish", {"summary": "done"})])
+    ctx = FakeContext(make_snapshot())
+    agent = _make_agent(llm, executor, ctx, max_steps=5)
+    run = agent.run()
+    assert [c[0] for c in executor.calls] == ["notify", "finish"]
+    assert any(e["kind"] == "skipped" for e in ctx.events)
+    assert run.success
+
+
+def test_endless_chatter_is_stopped_after_a_few_rounds() -> None:
+    """连续"我再想想"却没有任何动作 —— 有硬上界，不把步数烧在说话上。"""
+    from autopilot.agent import MAX_EMPTY_REPLIES
+
+    executor = FakeExecutor([])
+    llm = FakeLLM([LLMResponse(content="我再看看") for _ in range(20)])
+    agent = _make_agent(llm, executor, FakeContext(make_snapshot()), max_steps=30)
+    run = agent.run()
+    assert run.steps == MAX_EMPTY_REPLIES
+    assert "未给出" in run.stopped_reason
 
 
 def test_kill_switch_stops_the_loop() -> None:
